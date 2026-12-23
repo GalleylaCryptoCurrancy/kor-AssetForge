@@ -3,6 +3,10 @@ import path from "node:path";
 import "./src/env";
 
 const nextConfig: NextConfig = {
+  // The Docker image sets NEXT_OUTPUT=standalone so `next build` emits a
+  // self-contained server with only the traced node_modules it needs.
+  // See frontend/Dockerfile and docs/DOCKER.md.
+  output: process.env.NEXT_OUTPUT === "standalone" ? "standalone" : undefined,
   // React 19 compiler (stable in Next.js 16). "annotation" mode only compiles
   // components and hooks that opt in with the "use memo" directive, so it can
   // be adopted incrementally while existing components still have

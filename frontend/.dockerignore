@@ -1,0 +1,22 @@
+# Keep the frontend build context small and free of local artefacts.
+node_modules
+.next
+out
+coverage
+playwright-report
+test-results
+e2e
+__tests__
+**/*.test.ts
+**/*.test.tsx
+.lighthouseci
+.env
+.env.*
+!.env.example
+*.md
+.git
+.vscode
+.idea
+.DS_Store
+Dockerfile
+.dockerignore
