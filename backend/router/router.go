@@ -110,6 +110,7 @@ func SetupRouter(db *gorm.DB) *gin.Engine {
 		handlers.RequestLogger(),
 		middleware.PrometheusMetrics(),
 		handlers.GlobalErrorHandler(),
+		middleware.GzipCompression(config.LoadCompressionConfig()),
 		middleware.RequestSizeLimiter(2<<20),
 		middleware.SecurityHeaders(config.LoadSecurityHeadersConfig()),
 		middleware.CORS(config.LoadCORSConfig()),
