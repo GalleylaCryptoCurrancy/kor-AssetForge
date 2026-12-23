@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/redis/go-redis/v9"
 	"github.com/parkerwinner/kor-AssetForge/apperrors"
 	"github.com/parkerwinner/kor-AssetForge/config"
 	"github.com/parkerwinner/kor-AssetForge/middleware"
@@ -20,6 +19,7 @@ import (
 	"github.com/parkerwinner/kor-AssetForge/services"
 	"github.com/parkerwinner/kor-AssetForge/utils"
 	"github.com/parkerwinner/kor-AssetForge/validator"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -246,7 +246,10 @@ func (h *AssetHandler) ListTransactions(c *gin.Context) {
 
 	var transactions []models.Transaction
 	var total int64
-	query := h.db.Model(&models.Transaction{}).Order("created_at desc")
+	// Preload loads every transaction's asset in one batched query for
+	// the whole page instead of leaving clients (or a per-row lookup)
+	// to resolve asset_id one transaction at a time (#532).
+	query := h.db.Model(&models.Transaction{}).Preload("Asset").Order("created_at desc")
 	if queryParams.AssetID != 0 {
 		query = query.Where("asset_id = ?", queryParams.AssetID)
 	}
@@ -717,11 +720,49 @@ func (h *AssetHandler) ExecuteBatch(c *gin.Context) {
 
 	tx := h.db.Begin()
 
+	// Resolve every row the loop needs up front, in two batched queries
+	// total, instead of one SELECT per operation (#532). The transfer
+	// path only ever checked that the asset exists, and the
+	// cancel_listing path only read the listing's active flag, so a
+	// snapshot taken here is equivalent to the previous per-operation
+	// lookups inside this same transaction.
+	var transferAssetIDs []uint
+	var cancelListingIDs []string
+	for _, op := range req.Operations {
+		switch op.Type {
+		case "transfer":
+			transferAssetIDs = append(transferAssetIDs, op.AssetID)
+		case "cancel_listing":
+			if op.ExtraParams != nil {
+				if id, ok := op.ExtraParams["listing_id"].(string); ok {
+					cancelListingIDs = append(cancelListingIDs, id)
+				}
+			}
+		}
+	}
+	existingAssets, err := existingAssetIDs(tx, transferAssetIDs)
+	if err != nil {
+		tx.Rollback()
+		batch.Status = "failed"
+		batch.ErrorDetails = fmt.Sprintf("failed to load batch assets: %v", err)
+		h.db.Save(&batch)
+		apperrors.AbortWithError(c, apperrors.NewInternalError("Failed to load batch assets"))
+		return
+	}
+	listingsByID, err := listingsByListingID(tx, cancelListingIDs)
+	if err != nil {
+		tx.Rollback()
+		batch.Status = "failed"
+		batch.ErrorDetails = fmt.Sprintf("failed to load batch listings: %v", err)
+		h.db.Save(&batch)
+		apperrors.AbortWithError(c, apperrors.NewInternalError("Failed to load batch listings"))
+		return
+	}
+
 	for i, op := range req.Operations {
 		switch op.Type {
 		case "transfer":
-			var asset models.Asset
-			if err := tx.First(&asset, op.AssetID).Error; err != nil {
+			if !existingAssets[op.AssetID] {
 				failedOps++
 				lastError = fmt.Sprintf("operation %d: asset not found", i)
 				results = append(results, models.BatchOperationResult{Index: i, Type: op.Type, Error: lastError})
@@ -781,8 +822,8 @@ func (h *AssetHandler) ExecuteBatch(c *gin.Context) {
 				results = append(results, models.BatchOperationResult{Index: i, Type: op.Type, Error: lastError})
 				continue
 			}
-			var listing models.Listing
-			if err := tx.Where("listing_id = ?", listingID).First(&listing).Error; err != nil {
+			listing, ok := listingsByID[listingID]
+			if !ok {
 				failedOps++
 				lastError = fmt.Sprintf("operation %d: listing not found", i)
 				results = append(results, models.BatchOperationResult{Index: i, Type: op.Type, Error: lastError})
@@ -796,6 +837,11 @@ func (h *AssetHandler) ExecuteBatch(c *gin.Context) {
 			}
 			completedOps++
 			previousActive := listing.Active
+			// Keep the snapshot in sync so a duplicate cancel of the
+			// same listing in this batch reports previous_active=false,
+			// exactly as re-reading the row inside the transaction did.
+			listing.Active = false
+			listingsByID[listingID] = listing
 			results = append(results, models.BatchOperationResult{Index: i, Type: op.Type, Success: true, ResourceID: listingID, PreviousActive: &previousActive})
 
 		default:
@@ -1019,16 +1065,16 @@ func (h *AssetHandler) ListBatchTransactions(c *gin.Context) {
 }
 
 func (h *AssetHandler) notifyTransactionParticipants(transaction *models.Transaction) error {
-	participants := map[string]struct{}{}
-	for _, addr := range []string{transaction.FromAddress, transaction.ToAddress} {
-		participants[addr] = struct{}{}
+	// One batched lookup for both participants instead of one SELECT
+	// per address (#532). Unknown addresses are absent from the
+	// result and skipped, as before; a database error is now returned
+	// to the caller (which logs it) instead of being silently treated
+	// as "participant not found".
+	users, err := usersByStellarAddress(h.db, []string{transaction.FromAddress, transaction.ToAddress})
+	if err != nil {
+		return err
 	}
-
-	for addr := range participants {
-		var user models.User
-		if err := h.db.Select("email", "username").Where("stellar_address = ?", addr).First(&user).Error; err != nil {
-			continue
-		}
+	for _, user := range users {
 		if err := h.emailService.SendTransactionConfirmation(user.Email, user.Username, transaction.TxHash, transaction.Amount, transaction.AssetID, transaction.FromAddress, transaction.ToAddress); err != nil {
 			return err
 		}
