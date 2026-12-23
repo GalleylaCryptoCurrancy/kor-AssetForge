@@ -1,0 +1,44 @@
+# Root build context ignore list (#507).
+#
+# Service images are built from their own directories (backend/, frontend/),
+# which carry their own .dockerignore. This file covers any build that uses
+# the repository root as context (e.g. CI tooling images) and keeps secrets,
+# VCS metadata and heavy artefacts out of every context.
+.git
+.github
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.prod.example
+secrets/
+**/*.key
+**/*.pem
+
+# Dependencies and build output
+**/node_modules
+**/.next
+**/out
+**/target
+**/dist
+**/build
+**/coverage
+**/*.test
+**/*.out
+
+# Local data, backups and Terraform state
+backups/
+**/*.dump
+**/.terraform
+**/*.tfstate
+**/*.tfstate.*
+**/*.tfplan
+
+# Non-runtime project content
+docs/
+mobile/
+contracts/
+**/*.md
+!README.md
+.vscode/
+.idea/
+**/.DS_Store
