@@ -17,6 +17,7 @@ import (
 
 	"github.com/parkerwinner/kor-AssetForge/migrations"
 	"github.com/parkerwinner/kor-AssetForge/models"
+	stellarsvc "github.com/parkerwinner/kor-AssetForge/services/stellar"
 	"github.com/parkerwinner/kor-AssetForge/utils"
 
 	"gorm.io/driver/postgres"
@@ -659,6 +660,15 @@ func autoMigrateModels(db *gorm.DB) error {
 // Stellar Client
 // ============================================================
 
+// HorizonRetryConfig returns the Horizon retry policy (#475) from the
+// HORIZON_MAX_RETRIES / HORIZON_RETRY_BACKOFF / HORIZON_RETRY_MAX_BACKOFF /
+// HORIZON_CIRCUIT_FAILURE_THRESHOLD / HORIZON_CIRCUIT_OPEN_DURATION
+// environment variables, defaulting to 3 retries with 1s/2s/4s exponential
+// backoff. See backend/.env.example and docs/STELLAR_INTEGRATION.md.
+func HorizonRetryConfig() stellarsvc.RetryConfig {
+	return stellarsvc.RetryConfigFromEnv()
+}
+
 // InitStellarClient initializes the Stellar client.
 func InitStellarClient() (*utils.StellarClient, error) {
 	horizonURL := os.Getenv("STELLAR_HORIZON_URL")
@@ -669,9 +679,10 @@ func InitStellarClient() (*utils.StellarClient, error) {
 		networkType = "testnet"
 	}
 
-	return utils.NewStellarClient(
+	return utils.NewStellarClientWithRetry(
 		horizonURL,
 		networkType,
+		HorizonRetryConfig(),
 	)
 }
 
