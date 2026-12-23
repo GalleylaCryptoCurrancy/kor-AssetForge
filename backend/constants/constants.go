@@ -16,7 +16,7 @@ const (
 	MAX_PAGE_SIZE = 100
 
 	// DefaultPageSize is the page size applied when a client does not supply one.
-	DefaultPageSize = 10
+	DefaultPageSize = 20
 	DefaultServerPort = "8080"
 	DefaultRequestSize = 2 << 20
 	GlobalRateLimit = 20

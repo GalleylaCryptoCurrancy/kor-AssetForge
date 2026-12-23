@@ -374,6 +374,7 @@ func main() {
 			middleware.InvalidateOnWriteTags(cacheManager, "asset"),
 			assetHandler.TransferAsset)
 		v1.GET("/transactions", assetHandler.ListTransactions)
+		v1.GET("/marketplace/listings", assetHandler.ListMarketplaceListings)
 
 		// Search routes (#57)
 		searchBackend, searchErr := services.NewESSearchBackend(os.Getenv("ELASTICSEARCH_URL"), db)

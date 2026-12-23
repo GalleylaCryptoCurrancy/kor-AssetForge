@@ -29,9 +29,12 @@ type Pagination struct {
 	Limit      int         `json:"limit"`
 	Page       int         `json:"page"`
 	Total      int64       `json:"total"`
+	TotalCount int64       `json:"total_count"`
 	TotalPages int         `json:"total_pages"`
 	HasNext    bool        `json:"has_next"`
 	HasPrev    bool        `json:"has_prev"`
+	NextPage   *int        `json:"next_page,omitempty"`
+	PrevPage   *int        `json:"prev_page,omitempty"`
 	Links      Links       `json:"links"`
 	Data       interface{} `json:"data"`
 }
@@ -47,7 +50,10 @@ type Links struct {
 
 // GetPaginationParams extracts page and limit from query parameters
 func GetPaginationParams(c *gin.Context) (int, int) {
-	limitStr := c.DefaultQuery("limit", "10")
+	limitStr := c.Query("limit")
+	if limitStr == "" {
+		limitStr = c.DefaultQuery("page_size", strconv.Itoa(constants.DefaultPageSize))
+	}
 	pageStr := c.DefaultQuery("page", "1")
 
 	limit, _ := strconv.Atoi(limitStr)
@@ -80,17 +86,23 @@ func Paginate(db *gorm.DB, c *gin.Context, page, limit int, total *int64, value 
 	}
 
 	basePath := c.Request.URL.Path
+	baseURL := func(targetPage int) string {
+		params := c.Request.URL.Query()
+		params.Set("page", strconv.Itoa(targetPage))
+		params.Set("limit", strconv.Itoa(limit))
+		return basePath + "?" + params.Encode()
+	}
 	links := Links{
-		Self:  fmt.Sprintf("%s?page=%d&limit=%d", basePath, page, limit),
-		First: fmt.Sprintf("%s?page=1&limit=%d", basePath, limit),
-		Last:  fmt.Sprintf("%s?page=%d&limit=%d", basePath, totalPages, limit),
+		Self:  baseURL(page),
+		First: baseURL(1),
+		Last:  baseURL(totalPages),
 	}
 
 	if page > 1 {
-		links.Prev = fmt.Sprintf("%s?page=%d&limit=%d", basePath, page-1, limit)
+		links.Prev = baseURL(page - 1)
 	}
 	if page < totalPages {
-		links.Next = fmt.Sprintf("%s?page=%d&limit=%d", basePath, page+1, limit)
+		links.Next = baseURL(page + 1)
 	}
 
 	// Support Link header
@@ -103,14 +115,24 @@ func Paginate(db *gorm.DB, c *gin.Context, page, limit int, total *int64, value 
 	}
 	c.Header("Link", linkHeader)
 
-	return Pagination{
+	result := Pagination{
 		Limit:      limit,
 		Page:       page,
 		Total:      *total,
+		TotalCount: *total,
 		TotalPages: totalPages,
 		HasNext:    page < totalPages,
 		HasPrev:    page > 1,
 		Links:      links,
 		Data:       value,
-	}, nil
+	}
+	if links.Next != "" {
+		next := page + 1
+		result.NextPage = &next
+	}
+	if links.Prev != "" {
+		prev := page - 1
+		result.PrevPage = &prev
+	}
+	return result, nil
 }
