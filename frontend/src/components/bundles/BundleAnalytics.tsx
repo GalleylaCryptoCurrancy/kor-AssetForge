@@ -1,6 +1,4 @@
-"use client";
-
-import { BundleRecord } from "./BundleList";
+import type { BundleRecord } from "./BundleList";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Package, TrendingUp, ShoppingCart, BarChart2 } from "lucide-react";
 

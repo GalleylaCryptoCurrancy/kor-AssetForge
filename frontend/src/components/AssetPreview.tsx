@@ -1,5 +1,3 @@
-"use client";
-
 import type { ComponentType } from "react";
 import type { AssetWizardData, AssetWizardFees } from "@/components/AssetWizard";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";

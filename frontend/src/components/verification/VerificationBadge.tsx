@@ -1,5 +1,3 @@
-"use client";
-
 import { cn } from "@/lib/utils";
 import { ShieldCheck, ShieldOff, Clock } from "lucide-react";
 

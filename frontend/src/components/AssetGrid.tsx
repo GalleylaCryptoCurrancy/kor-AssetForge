@@ -1,8 +1,6 @@
-'use client'
-
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
-import { AssetInfo, StellarWallet } from '@/lib/stellar'
+import type { AssetInfo, StellarWallet } from '@/lib/stellar'
 import { formatAmount, truncateAddress } from '@/lib/utils'
 import { Building2, TrendingUp, Eye } from 'lucide-react'
 import Link from 'next/link'

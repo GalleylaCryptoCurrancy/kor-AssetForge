@@ -1,5 +1,3 @@
-"use client";
-
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -8,7 +6,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { StakingPool } from "@/components/StakingCard";
+import type { StakingPool } from "@/components/StakingCard";
 import { Gift, Sparkles } from "lucide-react";
 
 interface RewardsClaimProps {
