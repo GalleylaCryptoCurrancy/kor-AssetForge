@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/parkerwinner/kor-AssetForge/services"
+	"github.com/parkerwinner/kor-AssetForge/constants"
 )
 
 // AllowedImportExtensions lists the file extensions accepted for bulk upload.
@@ -18,7 +18,7 @@ var AllowedImportExtensions = map[string]bool{
 // ValidateBulkUploadFile checks that the uploaded file meets size and type requirements.
 // It returns the detected format ("csv" or "json") on success.
 func ValidateBulkUploadFile(fh *multipart.FileHeader) (string, error) {
-	if fh.Size > services.MaxImportFileBytes {
+	if fh.Size > constants.MaxImportFileBytes {
 		return "", errors.New("file exceeds the 10 MB limit")
 	}
 

@@ -9,14 +9,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/parkerwinner/kor-AssetForge/constants"
 	"github.com/parkerwinner/kor-AssetForge/models"
 	"gorm.io/gorm"
 )
 
 const (
-	maxImportRows    = 1000
-	maxImportFileMB  = 10
-	MaxImportFileBytes = maxImportFileMB * 1024 * 1024
+	maxImportRows = 1000
+	// Kept as an alias; canonical value in constants (import-cycle break).
+	MaxImportFileBytes = constants.MaxImportFileBytes
 )
 
 // BulkImportService handles parsing and processing of CSV/JSON asset import files.
