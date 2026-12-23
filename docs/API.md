@@ -114,6 +114,35 @@ Some endpoints use a richer envelope; see the endpoint's Swagger definition.
 Most endpoints are rate limited. When a limit is exceeded the API responds with
 `429 Too Many Requests` and a `Retry-After` header.
 
+## Response compression
+
+API responses are gzip-compressed when the client advertises support with
+`Accept-Encoding: gzip` (q-values are honoured, so `gzip;q=0` opts out) and
+the body is at least 1 KiB of JSON or text. Already-compressed content
+(images, video, archives) and pre-encoded responses are sent untouched, and
+every response carries `Vary: Accept-Encoding` so caches keep the plain and
+gzipped variants apart. Compressed responses have no `Content-Length` and
+carry a weak `ETag`.
+
+Operators can tune or disable compression via the environment:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `COMPRESSION_ENABLED` | `true` | Set to `false` to disable compression entirely |
+| `COMPRESSION_LEVEL` | `-1` | gzip level: `-1` (default balance), `1` (fastest) to `9` (smallest) |
+| `COMPRESSION_MIN_SIZE` | `1024` | Minimum body size in bytes before compression applies |
+
+Verify with curl:
+
+```bash
+curl -s -H 'Accept-Encoding: gzip' -D - https://<host>/api/v1/assets -o /dev/null
+# HTTP/1.1 200 OK
+# Content-Encoding: gzip
+# Vary: Accept-Encoding
+
+curl -s --compressed https://<host>/api/v1/assets | head
+```
+
 ## Support
 
 For API support, open an issue at

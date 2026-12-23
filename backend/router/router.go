@@ -112,6 +112,7 @@ func SetupRouter(db *gorm.DB) *gin.Engine {
 		middleware.RequestSizeLimiter(2<<20),
 		middleware.SecurityHeaders(config.LoadSecurityHeadersConfig()),
 		middleware.CORS(config.LoadCORSConfig()),
+		middleware.Compression(middleware.LoadCompressionConfig()), // gzip JSON/text responses (#535)
 		middleware.RequireJSON(),
 		middleware.RateLimit(20, time.Minute),
 		middleware.CSRFProtection(os.Getenv("CSRF_SECRET")),
