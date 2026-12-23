@@ -113,6 +113,7 @@ func SetupRouter(db *gorm.DB) *gin.Engine {
 		middleware.SecurityHeaders(config.LoadSecurityHeadersConfig()),
 		middleware.CORS(config.LoadCORSConfig()),
 		middleware.RequireJSON(),
+		middleware.ValidateRequestBody(), // reject malformed/scalar JSON bodies with 400 (#474)
 		middleware.RateLimit(20, time.Minute),
 		middleware.CSRFProtection(os.Getenv("CSRF_SECRET")),
 		middleware.VersionFromPath(),         // attach api_version to every request context (#124)
@@ -145,12 +146,12 @@ func SetupRouter(db *gorm.DB) *gin.Engine {
 		authGroup := v1.Group("/auth")
 		authGroup.Use(authRateLimiter.GeneralAuthRateLimit())
 		{
-			authGroup.POST("/register", registrationRateLimiter.RegisterRateLimit(), middleware.CaptchaAfter(registrationConfig.CaptchaAfter, registrationConfig.Window), authHandler.Register)
-			authGroup.POST("/login", authRateLimiter.LoginRateLimit(), authHandler.Login)
-			authGroup.POST("/refresh", authHandler.RefreshToken)
-			authGroup.POST("/verify-email", authRateLimiter.EmailVerificationRateLimit(), authHandler.VerifyEmail)
-			authGroup.POST("/forgot-password", authRateLimiter.PasswordResetRateLimit(), authHandler.ForgotPassword)
-			authGroup.POST("/reset-password", authHandler.ResetPassword)
+			authGroup.POST("/register", registrationRateLimiter.RegisterRateLimit(), middleware.CaptchaAfter(registrationConfig.CaptchaAfter, registrationConfig.Window), middleware.ValidateJSON[models.RegisterRequest](), authHandler.Register)
+			authGroup.POST("/login", authRateLimiter.LoginRateLimit(), middleware.ValidateJSON[models.LoginRequest](), authHandler.Login)
+			authGroup.POST("/refresh", middleware.ValidateJSON[models.RefreshTokenRequest](), authHandler.RefreshToken)
+			authGroup.POST("/verify-email", authRateLimiter.EmailVerificationRateLimit(), middleware.ValidateJSON[models.VerifyEmailRequest](), authHandler.VerifyEmail)
+			authGroup.POST("/forgot-password", authRateLimiter.PasswordResetRateLimit(), middleware.ValidateJSON[models.ForgotPasswordRequest](), authHandler.ForgotPassword)
+			authGroup.POST("/reset-password", middleware.ValidateJSON[models.ResetPasswordRequest](), authHandler.ResetPassword)
 		}
 
 		// Protected user routes
