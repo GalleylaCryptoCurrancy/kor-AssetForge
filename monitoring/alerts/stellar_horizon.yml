@@ -1,0 +1,35 @@
+groups:
+  - name: stellar-horizon
+    interval: 30s
+    rules:
+      - alert: HorizonCircuitBreakerOpen
+        expr: max(stellar_horizon_circuit_breaker_state) == 2
+        for: 2m
+        labels:
+          severity: critical
+          service: stellar
+        annotations:
+          summary: "Horizon circuit breaker has been open for 2 minutes"
+          description: "Horizon calls are failing fast with ErrCircuitOpen. Check Horizon status and STELLAR_HORIZON_URL; see docs/STELLAR_INTEGRATION.md#horizon-retry-and-circuit-breaker."
+
+      - alert: HorizonRetryRateHigh
+        expr: |
+          sum(rate(stellar_horizon_retries_total[10m]))
+          /
+          clamp_min(sum(rate(stellar_horizon_requests_total[10m])), 0.001) > 0.25
+        for: 10m
+        labels:
+          severity: warning
+          service: stellar
+        annotations:
+          summary: "More than 25% of Horizon requests need a retry"
+          description: "Horizon is returning 5xx or timing out frequently. Breakdown by reason: stellar_horizon_retries_total."
+
+      - alert: HorizonRetriesExhausted
+        expr: sum by (reason) (increase(stellar_horizon_retries_exhausted_total[15m])) > 5
+        labels:
+          severity: warning
+          service: stellar
+        annotations:
+          summary: "Horizon requests failing after all retries ({{ $labels.reason }})"
+          description: "{{ $value | humanize }} Horizon requests exhausted retries in 15m."

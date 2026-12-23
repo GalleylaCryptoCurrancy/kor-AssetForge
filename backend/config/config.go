@@ -16,8 +16,10 @@ import (
 
 	"github.com/parkerwinner/kor-AssetForge/migrations"
 	"github.com/parkerwinner/kor-AssetForge/models"
+	stellarsvc "github.com/parkerwinner/kor-AssetForge/services/stellar"
 	"github.com/parkerwinner/kor-AssetForge/utils"
 
+	"go.uber.org/zap"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
@@ -669,10 +671,45 @@ func InitStellarClient() (*utils.StellarClient, error) {
 		networkType = "testnet"
 	}
 
-	return utils.NewStellarClient(
+	client, err := utils.NewStellarClient(
 		horizonURL,
 		networkType,
 	)
+	if err != nil {
+		return nil, err
+	}
+
+	// Route Horizon calls through the retry/circuit-breaker transport (#475).
+	logger, logErr := zap.NewProduction()
+	if logErr != nil {
+		logger = zap.NewNop()
+	}
+	client.HorizonClient = stellarsvc.NewHorizonClient(
+		client.HorizonClient.HorizonURL,
+		LoadHorizonRetryConfig(),
+		logger.With(zap.String("component", "horizon")),
+	)
+
+	return client, nil
+}
+
+// LoadHorizonRetryConfig loads the Horizon retry and circuit-breaker policy.
+//
+//	HORIZON_MAX_RETRIES          retries after the first attempt (default 3, 0 disables)
+//	HORIZON_RETRY_BACKOFF        initial backoff, doubled each retry (default 1s)
+//	HORIZON_RETRY_MAX_BACKOFF    cap for a single backoff (default 30s)
+//	HORIZON_REQUEST_TIMEOUT      per-attempt response header timeout (default 10s)
+//	HORIZON_CB_THRESHOLD         consecutive failures that open the breaker (default 5)
+//	HORIZON_CB_COOLDOWN          time the breaker stays open (default 30s)
+func LoadHorizonRetryConfig() stellarsvc.RetryConfig {
+	return stellarsvc.RetryConfig{
+		MaxRetries:       envIntAllowZero("HORIZON_MAX_RETRIES", stellarsvc.DefaultHorizonMaxRetries),
+		InitialBackoff:   envDuration("HORIZON_RETRY_BACKOFF", stellarsvc.DefaultHorizonInitialBackoff),
+		MaxBackoff:       envDuration("HORIZON_RETRY_MAX_BACKOFF", stellarsvc.DefaultHorizonMaxBackoff),
+		RequestTimeout:   envDuration("HORIZON_REQUEST_TIMEOUT", stellarsvc.DefaultHorizonRequestTimeout),
+		BreakerThreshold: envInt("HORIZON_CB_THRESHOLD", stellarsvc.DefaultHorizonBreakerThreshold),
+		BreakerCooldown:  envDuration("HORIZON_CB_COOLDOWN", stellarsvc.DefaultHorizonBreakerCooldown),
+	}
 }
 
 // ============================================================
