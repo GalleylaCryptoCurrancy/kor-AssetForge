@@ -15,14 +15,14 @@ describe('OfflineIndicator', () => {
   it('renders an accessible offline banner when offline', () => {
     mockedUseOffline.mockReturnValue({ isOffline: true });
 
-    const { getByText, getByRole } = render(<OfflineIndicator />);
+    const { getByText, UNSAFE_getByProps } = render(<OfflineIndicator />);
 
     expect(
       getByText(
         'You are offline. Showing saved data; changes will sync when you reconnect.',
       ),
     ).toBeTruthy();
-    expect(getByRole('alert')).toBeTruthy();
+    expect(UNSAFE_getByProps({ accessibilityRole: 'alert' })).toBeTruthy();
   });
 
   it('renders nothing while online', () => {

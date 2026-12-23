@@ -11,6 +11,8 @@ module.exports = {
   // Kept from the previous inline `jest` config in package.json.
   testEnvironment: 'node',
   setupFiles: ['<rootDir>/jest.setup.js'],
+  // Cold RN/Babel transforms can exceed Jest's 5s default on slow CI.
+  testTimeout: 15000,
   testMatch: ['**/__tests__/**/*.test.{ts,tsx}'],
   // The preset only transpiles react-native/@react-native packages; the
   // navigation, Stellar and testing-library packages also ship untranspiled
