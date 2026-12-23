@@ -4,7 +4,7 @@ package constants
 
 const (
 	// MAX_BATCH_SIZE is the global maximum number of operations allowed in a single batch transaction.
-	MaxBatchSize   = 50
+	MaxBatchSize = 50
 	MAX_BATCH_SIZE = MaxBatchSize
 
 	// DefaultMaxBatchSize provides a default fallback for batch size limits.
@@ -16,17 +16,12 @@ const (
 	MAX_PAGE_SIZE = 100
 
 	// DefaultPageSize is the page size applied when a client does not supply one.
-	DefaultPageSize    = 10
-	DefaultServerPort  = "8080"
+	DefaultPageSize = 10
+	DefaultServerPort = "8080"
 	DefaultRequestSize = 2 << 20
-	GlobalRateLimit    = 20
-
-	// MaxImportFileBytes is the bulk-upload size limit (10 MB). It lives in
-	// constants (not services) so validator can use it without an import
-	// cycle: services -> middleware -> validator -> services.
-	MaxImportFileBytes           = 10 * 1024 * 1024
+	GlobalRateLimit = 20
 	GlobalRateLimitWindowMinutes = 1
-	AssetCacheTTLMinutes         = 5
-	OracleCacheTTLMinutes        = 1
-	UserProfileCacheTTLMinutes   = 60
+	AssetCacheTTLMinutes = 5
+	OracleCacheTTLMinutes = 1
 )
+
