@@ -8,28 +8,19 @@ import {
   TextInput,
   ActivityIndicator,
 } from 'react-native';
-import { useQuery } from 'react-query';
-import api from '../../services/api';
+import { useMarketplaceAssets } from '../../hooks/useAssets';
 
 export default function BrowseScreen({ navigation }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [assetType, setAssetType] = useState('');
 
-  const { data, isLoading, error } = useQuery(
-    ['assets', searchQuery, assetType],
-    () =>
-      api.get('/assets/search', {
-        params: {
-          q: searchQuery,
-          asset_type: assetType,
-          limit: 50,
-          page: 1,
-        },
-      }),
-    {
-      select: (response) => response.data,
-    }
-  );
+  const { data: result, isLoading, error } = useMarketplaceAssets({
+    q: searchQuery,
+    asset_type: assetType,
+    limit: 50,
+    page: 1,
+  });
+  const data = result?.data;
 
   const handleAssetPress = (asset) => {
     navigation.navigate('Detail', { assetId: asset.id });
@@ -58,6 +49,11 @@ export default function BrowseScreen({ navigation }) {
         placeholderTextColor="#999"
       />
 
+      {result?.fromCache && (
+        <Text style={styles.cachedText}>
+          Saved listings from {new Date(result.savedAt).toLocaleString()}
+        </Text>
+      )}
       {isLoading ? (
         <ActivityIndicator size="large" color="#007AFF" style={{ marginTop: 20 }} />
       ) : error ? (
@@ -120,6 +116,12 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: '#999',
     marginTop: 4,
+  },
+  cachedText: {
+    textAlign: 'center',
+    color: '#666',
+    fontSize: 12,
+    marginBottom: 4,
   },
   errorText: {
     textAlign: 'center',

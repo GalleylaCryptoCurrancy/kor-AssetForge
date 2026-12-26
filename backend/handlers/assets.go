@@ -12,14 +12,15 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/redis/go-redis/v9"
 	"github.com/parkerwinner/kor-AssetForge/apperrors"
 	"github.com/parkerwinner/kor-AssetForge/config"
+	"github.com/parkerwinner/kor-AssetForge/eventstore"
 	"github.com/parkerwinner/kor-AssetForge/middleware"
 	"github.com/parkerwinner/kor-AssetForge/models"
 	"github.com/parkerwinner/kor-AssetForge/services"
 	"github.com/parkerwinner/kor-AssetForge/utils"
 	"github.com/parkerwinner/kor-AssetForge/validator"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -36,6 +37,31 @@ type AssetHandler struct {
 	workflow             *services.WorkflowService
 	metadataService      *services.MetadataService
 	transferValidator    *services.TransferValidator
+	searchIndex          assetIndexer
+}
+
+type assetIndexer interface {
+	IndexAsset(ctx context.Context, asset *models.Asset) error
+}
+
+// SetSearchIndex makes asset writes keep the search index in sync.
+func (h *AssetHandler) SetSearchIndex(index assetIndexer) {
+	h.searchIndex = index
+}
+
+// indexAsset pushes the asset to the search index in the background; an
+// indexing failure must never fail the write that triggered it.
+func (h *AssetHandler) indexAsset(asset models.Asset) {
+	if h.searchIndex == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := h.searchIndex.IndexAsset(ctx, &asset); err != nil {
+			log.Printf("Warning: failed to index asset %d: %v", asset.ID, err)
+		}
+	}()
 }
 
 func NewAssetHandler(db *gorm.DB, stellarClient contractInvoker, redisClient *redis.Client, emailService services.EmailService, contractID string, workflow ...*services.WorkflowService) (*AssetHandler, error) {
@@ -123,10 +149,24 @@ func (h *AssetHandler) TokenizeAsset(c *gin.Context) {
 		Verified:     false,
 	}
 
-	if err := h.db.Create(&asset).Error; err != nil {
+	store := eventstore.New(h.db)
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&asset).Error; err != nil {
+			return err
+		}
+		store = eventstore.New(tx)
+		_, err := store.Append(c.Request.Context(), asset.ID, models.AssetCreated, map[string]interface{}{
+			"name": asset.Name, "symbol": asset.Symbol, "description": asset.Description,
+			"asset_type": asset.AssetType, "owner_address": asset.OwnerAddress,
+			"total_supply": asset.TotalSupply,
+		}, nil, "")
+		return err
+	})
+	if err != nil {
 		apperrors.AbortWithError(c, apperrors.Wrap(err, apperrors.CodeDatabaseError, "Failed to create asset record", http.StatusInternalServerError))
 		return
 	}
+	BroadcastEvent(TopicAssets, EventAssetCreated, gin.H{"assetId": asset.ID})
 	c.Set("audit_asset_id", asset.ID)
 	middleware.SetAssetAuditState(c, nil, asset)
 
@@ -140,6 +180,7 @@ func (h *AssetHandler) TokenizeAsset(c *gin.Context) {
 	params := []interface{}{req.Name, req.Symbol, req.TotalSupply, req.IssuerAccount}
 	txHash, err := h.stellarClient.InvokeContract(h.assetTokenContractID, "mint", params)
 	if err != nil {
+		h.indexAsset(asset)
 		c.JSON(http.StatusAccepted, gin.H{
 			"message": "Asset created in database but contract invocation failed",
 			"asset":   asset,
@@ -150,6 +191,7 @@ func (h *AssetHandler) TokenizeAsset(c *gin.Context) {
 	h.db.Model(&asset).Update("verified", true)
 	asset.Verified = true
 	middleware.SetAssetAuditState(c, nil, asset)
+	h.indexAsset(asset)
 
 	c.JSON(http.StatusCreated, gin.H{
 		"message": "Asset tokenized successfully",
@@ -165,26 +207,11 @@ func (h *AssetHandler) TokenizeAsset(c *gin.Context) {
 // @Accept json
 // @Produce json
 // @Param page query int false "Page number" default(1)
-// @Param limit query int false "Page size" default(10)
+// @Param limit query int false "Page size" default(20) maximum(100)
 // @Success 200 {object} utils.Pagination
 // @Failure 500 {object} apperrors.ErrorResponse
 // @Router /assets [get]
 func (h *AssetHandler) ListAssets(c *gin.Context) {
-	cacheKey := "kor:asset:list:page1"
-
-	// Try fetching from Redis first
-	if h.redisClient != nil {
-		ctx := context.Background()
-		cachedData, err := h.redisClient.Get(ctx, cacheKey).Result()
-		if err == nil {
-			log.Printf("Cache hit for %s", cacheKey)
-			c.Data(http.StatusOK, "application/json", []byte(cachedData))
-			return
-		} else if err != redis.Nil {
-			log.Printf("Redis error on Get %s: %v", cacheKey, err)
-		}
-	}
-
 	var query validator.PaginationQuery
 	if err := c.ShouldBindQuery(&query); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -195,6 +222,9 @@ func (h *AssetHandler) ListAssets(c *gin.Context) {
 	if page == 0 {
 		page = 1
 	}
+	if query.Limit == 0 {
+		query.Limit = query.PageSize
+	}
 	limit := clampPageLimit(query.Limit)
 
 	var assets []models.Asset
@@ -203,16 +233,6 @@ func (h *AssetHandler) ListAssets(c *gin.Context) {
 	if err != nil {
 		apperrors.AbortWithError(c, apperrors.Wrap(err, apperrors.CodeDatabaseError, "Failed to fetch assets", http.StatusInternalServerError))
 		return
-	}
-
-	// Save to Redis (simplified: only cache page 1 default view for now to match upstream)
-	if h.redisClient != nil && page == 1 {
-		if jsonData, err := json.Marshal(paginationRes); err == nil {
-			ctx := context.Background()
-			if err := h.redisClient.Set(ctx, cacheKey, jsonData, 5*time.Minute).Err(); err != nil {
-				log.Printf("Warning: failed to cache list: %v", err)
-			}
-		}
 	}
 
 	c.JSON(http.StatusOK, paginationRes)
@@ -225,7 +245,7 @@ func (h *AssetHandler) ListAssets(c *gin.Context) {
 // @Accept json
 // @Produce json
 // @Param page query int false "Page number" default(1)
-// @Param limit query int false "Page size" default(10)
+// @Param limit query int false "Page size" default(20) maximum(100)
 // @Param asset_id query int false "Filter by asset ID"
 // @Success 200 {object} utils.Pagination
 // @Failure 400 {object} apperrors.ErrorResponse
@@ -241,6 +261,9 @@ func (h *AssetHandler) ListTransactions(c *gin.Context) {
 	page := queryParams.Page
 	if page == 0 {
 		page = 1
+	}
+	if queryParams.Limit == 0 {
+		queryParams.Limit = queryParams.PageSize
 	}
 	limit := clampPageLimit(queryParams.Limit)
 
@@ -260,6 +283,46 @@ func (h *AssetHandler) ListTransactions(c *gin.Context) {
 		return
 	}
 
+	c.JSON(http.StatusOK, paginationRes)
+}
+
+// ListMarketplaceListings returns marketplace listings with pagination.
+// @Summary List marketplace listings
+// @Description Get a paginated list of marketplace listings
+// @Tags marketplace
+// @Produce json
+// @Param page query int false "Page number" default(1)
+// @Param limit query int false "Page size" default(20) maximum(100)
+// @Param active query bool false "Only return active listings" default(true)
+// @Success 200 {object} utils.Pagination
+// @Router /marketplace/listings [get]
+func (h *AssetHandler) ListMarketplaceListings(c *gin.Context) {
+	var queryParams validator.PaginationQuery
+	if err := c.ShouldBindQuery(&queryParams); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if queryParams.Limit == 0 {
+		queryParams.Limit = queryParams.PageSize
+	}
+	page := queryParams.Page
+	if page == 0 {
+		page = 1
+	}
+	limit := clampPageLimit(queryParams.Limit)
+
+	query := h.db.Model(&models.Listing{}).Preload("Asset").Order("created_at DESC", "id DESC")
+	if c.DefaultQuery("active", "true") == "true" {
+		query = query.Where("active = ?", true)
+	}
+
+	var listings []models.Listing
+	var total int64
+	paginationRes, err := utils.Paginate(query, c, page, limit, &total, &listings)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch marketplace listings"})
+		return
+	}
 	c.JSON(http.StatusOK, paginationRes)
 }
 
@@ -372,10 +435,21 @@ func (h *AssetHandler) ListAssetForSale(c *gin.Context) {
 		ListingID:    listingID,
 	}
 
-	if err := h.db.Create(&listing).Error; err != nil {
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&listing).Error; err != nil {
+			return err
+		}
+		store := eventstore.New(tx)
+		_, err := store.Append(c.Request.Context(), listing.AssetID, models.PriceUpdated, map[string]interface{}{
+			"listing_id": listing.ID, "price_per_unit": listing.PricePerUnit,
+		}, nil, "")
+		return err
+	})
+	if err != nil {
 		apperrors.AbortWithError(c, apperrors.Wrap(err, apperrors.CodeDatabaseError, "Failed to create listing", http.StatusInternalServerError))
 		return
 	}
+	BroadcastEvent(TopicMarketplace, EventListingCreated, gin.H{"listingId": listing.ID, "assetId": listing.AssetID})
 
 	if h.redisClient != nil {
 		ctx := context.Background()
@@ -464,10 +538,26 @@ func (h *AssetHandler) TransferAsset(c *gin.Context) {
 		Memo:        req.Memo,
 	}
 
-	if err := h.db.Create(&transaction).Error; err != nil {
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&transaction).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&asset).Update("owner_address", req.ToAddress).Error; err != nil {
+			return err
+		}
+		store := eventstore.New(tx)
+		_, err := store.Append(c.Request.Context(), asset.ID, models.OwnershipTransferred, map[string]interface{}{
+			"from_address": req.FromAddress,
+			"to_address":   req.ToAddress,
+			"amount":       req.Amount,
+		}, nil, "")
+		return err
+	})
+	if err != nil {
 		apperrors.AbortWithError(c, apperrors.Wrap(err, apperrors.CodeDatabaseError, "Failed to record transaction", http.StatusInternalServerError))
 		return
 	}
+	BroadcastEvent(TopicAssets, EventAssetUpdated, gin.H{"assetId": asset.ID, "ownerAddress": req.ToAddress})
 
 	if h.emailService != nil {
 		if err := h.notifyTransactionParticipants(&transaction); err != nil {
@@ -518,12 +608,24 @@ func (h *AssetHandler) UpdateMetadata(c *gin.Context) {
 
 	asset.MetadataURI = req.MetadataURI
 	asset.MetadataHash = req.MetadataHash
-	if err := h.db.Save(&asset).Error; err != nil {
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Save(&asset).Error; err != nil {
+			return err
+		}
+		store := eventstore.New(tx)
+		_, err := store.Append(c.Request.Context(), asset.ID, models.MetadataUpdated, map[string]interface{}{
+			"metadata_uri": asset.MetadataURI, "metadata_hash": asset.MetadataHash,
+		}, nil, "")
+		return err
+	})
+	if err != nil {
 		apperrors.AbortWithError(c, apperrors.NewInternalError("Failed to update metadata"))
 		return
 	}
+	BroadcastEvent(TopicAssets, EventAssetUpdated, gin.H{"assetId": asset.ID})
 	c.Set("audit_asset_id", asset.ID)
 	middleware.SetAssetAuditState(c, before, asset)
+	h.indexAsset(asset)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":       "Metadata updated successfully",
@@ -606,6 +708,7 @@ func (h *AssetHandler) MakeMetadataImmutable(c *gin.Context) {
 	}
 	c.Set("audit_asset_id", asset.ID)
 	middleware.SetAssetAuditState(c, before, asset)
+	h.indexAsset(asset)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":      "Metadata is now immutable",
@@ -1265,6 +1368,7 @@ func (h *AssetHandler) RevertMetadataVersion(c *gin.Context) {
 		apperrors.AbortWithError(c, apperrors.NewInternalError("Failed to revert metadata"))
 		return
 	}
+	h.indexAsset(asset)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":       "Metadata reverted successfully",

@@ -1,4 +1,11 @@
--- Migration 0043: Composite indexes for multi-column WHERE + ORDER BY created_at (#476)
+-- Migration 0045: Composite indexes for multi-column WHERE + ORDER BY created_at (#476)
+--
+-- Renumbered from 0043 during conflict resolution with current main
+-- (0043/0044 were taken by device_tokens, asset_events and
+-- 0044_add_composite_and_fk_indexes). The three indexes that 0044 already
+-- added (idx_transactions_asset_created_at, idx_payments_user_created_at,
+-- idx_payments_status_created_at) are not repeated here, so this migration
+-- adds the remaining 22 composite indexes only.
 --
 -- Audit summary (all *.up.sql migrations through 0042):
 --   * 89 tables, 113 foreign-key columns, 246 existing indexes.
@@ -24,19 +31,13 @@ CREATE INDEX IF NOT EXISTS idx_listings_active_created_at
 CREATE INDEX IF NOT EXISTS idx_listings_asset_active_created_at
     ON listings (asset_id, active, created_at DESC);
 
--- Transaction history per asset / per status, newest first
--- (handlers/assets.go: WHERE asset_id = ? ORDER BY created_at desc).
-CREATE INDEX IF NOT EXISTS idx_transactions_asset_created_at
-    ON transactions (asset_id, created_at DESC);
+-- Transaction history per status, newest first
+-- (per-asset index already added by 0044).
 CREATE INDEX IF NOT EXISTS idx_transactions_status_created_at
     ON transactions (status, created_at DESC);
 
--- Payment history per user / per status, newest first
--- (services/payment_gateway.go: WHERE user_id = ? ORDER BY created_at desc).
-CREATE INDEX IF NOT EXISTS idx_payments_user_created_at
-    ON payments (user_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_payments_status_created_at
-    ON payments (status, created_at DESC);
+-- Payment history indexes (per user / per status) were already
+-- added by 0044, so they are not repeated here.
 
 -- Notification feed per user, newest first
 -- (handlers/notifications.go: WHERE user_id = ? ORDER BY created_at DESC).

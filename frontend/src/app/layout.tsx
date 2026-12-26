@@ -6,6 +6,7 @@ import "@/styles/forms.css";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { ToastContainer } from "@/components/ui/Toast";
 import { OnboardingProvider } from "@/components/onboarding/OnboardingProvider";
+import { ThemeProvider } from "@/providers/ThemeProvider";
 import { ServiceWorkerRegister } from "@/components/pwa/ServiceWorkerRegister";
 import { InstallPrompt } from "@/components/pwa/InstallPrompt";
 import { OfflineIndicator } from "@/components/pwa/OfflineIndicator";
@@ -81,25 +82,28 @@ export default async function RootLayout({
   return (
     <html
       lang={locale}
+      suppressHydrationWarning
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
       <body className="min-h-full flex flex-col">
         <a href="#main-content" className="skip-link">
           Skip to main content
         </a>
-        <NextIntlClientProvider messages={messages} locale={locale}>
-          <ErrorBoundary>
-            <Providers>
-              <OnboardingProvider>
-                {children}
-              </OnboardingProvider>
-            </Providers>
-          </ErrorBoundary>
-        </NextIntlClientProvider>
-        <ToastContainer />
-        <OfflineIndicator />
-        <InstallPrompt />
-        <ServiceWorkerRegister />
+        <ThemeProvider>
+          <NextIntlClientProvider messages={messages} locale={locale}>
+            <ErrorBoundary>
+              <Providers>
+                <OnboardingProvider>
+                  {children}
+                </OnboardingProvider>
+              </Providers>
+            </ErrorBoundary>
+          </NextIntlClientProvider>
+          <ToastContainer />
+          <OfflineIndicator />
+          <InstallPrompt />
+          <ServiceWorkerRegister />
+        </ThemeProvider>
       </body>
     </html>
   );

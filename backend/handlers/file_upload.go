@@ -7,6 +7,7 @@ import (
 
 	"github.com/parkerwinner/kor-AssetForge/apperrors"
 	"github.com/parkerwinner/kor-AssetForge/config"
+	imagestorage "github.com/parkerwinner/kor-AssetForge/services/storage"
 	"github.com/parkerwinner/kor-AssetForge/utils"
 )
 
@@ -48,10 +49,25 @@ func (h *FileUploadHandler) Upload(c *gin.Context) {
 		return
 	}
 
+	if _, err := f.Seek(0, 0); err != nil {
+		apperrors.AbortWithError(c, apperrors.NewBadRequestError("Unable to read uploaded file"))
+		return
+	}
+
+	var variants []imagestorage.ImageVariant
+	if mimeType == "image/jpeg" || mimeType == "image/png" {
+		variants, _, err = imagestorage.ProcessImageVariants(f, mimeType)
+		if err != nil {
+			apperrors.AbortWithError(c, apperrors.NewBadRequestError("Unable to process uploaded image"))
+			return
+		}
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"message":    "file validated",
 		"file_name":  fh.Filename,
 		"mime_type":  mimeType,
 		"size_bytes": fh.Size,
+		"image_variants": variants,
 	})
 }

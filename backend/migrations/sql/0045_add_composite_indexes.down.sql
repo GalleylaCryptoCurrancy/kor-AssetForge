@@ -1,4 +1,4 @@
--- Rollback 0043: Drop composite indexes added for #476 (reverse order).
+-- Rollback 0045: Drop composite indexes added for #476 (reverse order).
 
 DROP INDEX IF EXISTS idx_users_created_at;
 DROP INDEX IF EXISTS idx_reward_distributions_asset_created_at;
@@ -19,9 +19,6 @@ DROP INDEX IF EXISTS idx_p2p_orders_status_asset_created_at;
 DROP INDEX IF EXISTS idx_webhook_delivery_logs_status_next_retry;
 DROP INDEX IF EXISTS idx_webhook_delivery_logs_subscription_created_at;
 DROP INDEX IF EXISTS idx_notifications_user_created_at;
-DROP INDEX IF EXISTS idx_payments_status_created_at;
-DROP INDEX IF EXISTS idx_payments_user_created_at;
 DROP INDEX IF EXISTS idx_transactions_status_created_at;
-DROP INDEX IF EXISTS idx_transactions_asset_created_at;
 DROP INDEX IF EXISTS idx_listings_asset_active_created_at;
 DROP INDEX IF EXISTS idx_listings_active_created_at;

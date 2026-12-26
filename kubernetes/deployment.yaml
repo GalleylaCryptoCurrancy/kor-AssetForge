@@ -91,6 +91,8 @@ spec:
                 secretKeyRef:
                   name: assetforge-api-secrets
                   key: JWT_SECRET
+          # Also closes #489: requests/limits below, plus the HPA and
+          # PodDisruptionBudget further down this file, are already in place.
           resources:
             requests:
               cpu: "250m"

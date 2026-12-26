@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -17,14 +16,18 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 
 	"github.com/parkerwinner/kor-AssetForge/apperrors"
 	"github.com/parkerwinner/kor-AssetForge/config"
+	"github.com/parkerwinner/kor-AssetForge/logger"
 	"github.com/parkerwinner/kor-AssetForge/models"
 	"github.com/parkerwinner/kor-AssetForge/services"
 )
+
+var authLogger = logger.MustNewLogger("auth-handler")
 
 // AuthConfig holds authentication configuration
 type AuthConfig struct {
@@ -223,7 +226,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 
 	if h.emailService != nil {
 		if err := h.emailService.SendVerificationEmail(user.Email, user.Username, emailToken); err != nil {
-			log.Printf("failed to queue verification email: %v", err)
+			authLogger.Warn("failed to queue verification email", zap.Uint("user_id", user.ID), zap.Error(err))
 		}
 	}
 

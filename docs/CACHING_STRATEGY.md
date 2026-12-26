@@ -57,6 +57,47 @@ is applied to every asset-derived cache entry (`/assets`, `/assets/:id`,
 there to go stale — if search result caching is added in the future, tagging
 those entries `"asset"` as well will keep them consistent with asset writes
 using the same mechanism.
+## TTLs per data type
+
+| Data | Route | Key prefix | TTL |
+|---|---|---|---|
+| Asset list and detail, metadata | `GET /api/v1/assets`, `/assets/:id`, `/assets/:id/metadata` | `kor:asset` | 5 min (`AssetCacheTTLMinutes`) |
+| Oracle prices | `GET /api/v1/oracle/price`, `/assets/:id/oracle-price` | `kor:oracle` | 1 min |
+| User profile | `GET /api/v1/profile`, `GET /api/v2/profile` | `kor:user:<id>` | 1 h (`UserProfileCacheTTLMinutes`) |
+
+## Per-user caching
+
+`middleware.UserHTTPCache` caches a response under the caller's own prefix
+(`kor:user:<user_id>:<uri>`), so one user's profile is never served to another.
+Requests without an authenticated `user_id` bypass the cache.
+
+Profiles can change from many places (2FA, KYC approval by an admin, role
+changes), so invalidation is not tied to routes.
+`utils.RegisterUserCacheInvalidation` registers GORM callbacks that run after
+every update or delete on the `users` table:
+
+- When the statement targets one user (`db.Model(&user).Update(...)`,
+  `db.Save(&user)`), only `kor:user:<id>:*` is cleared.
+- When the user can't be determined (`db.Model(&User{}).Where(...).Updates(...)`),
+  every `kor:user:*` entry is cleared.
+- Raw `db.Exec` statements bypass GORM callbacks. Avoid them for user writes,
+  or clear the prefix by hand.
+
+## Prometheus metrics
+
+`CacheManager.Get` exports per-tier counters on `/metrics`:
+
+- `cache_hits_total{cache_type="l1"|"redis"}`
+- `cache_misses_total{cache_type="l1"|"redis"}`
+
+An L1 miss that Redis serves counts as `l1` miss plus `redis` hit. The overall
+hit rate shown in the Grafana dashboard is
+`sum(rate(cache_hits_total[5m])) / (sum(rate(cache_hits_total[5m])) + sum(rate(cache_misses_total[5m])))`,
+and `monitoring/prometheus-rules.yml` alerts on a high miss ratio per tier.
+The issue target is a hit rate above 60% after warmup, so watch the
+`redis` tier, which is the one shared across instances. The JSON snapshot at
+`/metrics/cache` is still available for quick checks.
+
 # AssetForge Caching Strategy & Architecture
 
 ## 1. Overview & Architecture

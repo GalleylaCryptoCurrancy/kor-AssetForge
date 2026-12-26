@@ -1,0 +1,30 @@
+name: Contract Gas Benchmarks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gas-benchmarks:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run gas benchmark suite
+        run: |
+          mkdir -p target/gas-benchmarks
+          cargo test --test gas_benchmarks -- --nocapture | tee target/gas-benchmarks/report.txt
+      - name: Enforce thresholds
+        run: python3 ../scripts/check_gas_thresholds.py gas_thresholds.json target/gas-benchmarks/report.txt
+      - name: Upload gas report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gas-benchmark-report
+          path: contracts/target/gas-benchmarks/
