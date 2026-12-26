@@ -11,8 +11,6 @@ type PrometheusMetrics struct {
 	HTTPResponseSize    prometheus.HistogramVec
 	DBQueryDuration     prometheus.HistogramVec
 	DBErrors            prometheus.CounterVec
-	CacheHits           prometheus.CounterVec
-	CacheMisses         prometheus.CounterVec
 	ActiveConnections   prometheus.GaugeVec
 }
 
@@ -55,20 +53,6 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 				Help: "Total number of database errors",
 			},
 			[]string{"query_type", "table"},
-		),
-		CacheHits: *promauto.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "cache_hits_total",
-				Help: "Total number of cache hits",
-			},
-			[]string{"cache_type"},
-		),
-		CacheMisses: *promauto.NewCounterVec(
-			prometheus.CounterOpts{
-				Name: "cache_misses_total",
-				Help: "Total number of cache misses",
-			},
-			[]string{"cache_type"},
 		),
 		ActiveConnections: *promauto.NewGaugeVec(
 			prometheus.GaugeOpts{

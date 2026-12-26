@@ -1,0 +1,37 @@
+groups:
+  - name: background-jobs
+    interval: 30s
+    rules:
+      - alert: BackgroundJobFailureRateHigh
+        expr: |
+          sum by (task_type) (rate(background_jobs_processed_total{status="failed"}[10m]))
+          /
+          sum by (task_type) (rate(background_jobs_processed_total[10m])) > 0.2
+        for: 10m
+        labels:
+          severity: warning
+          service: jobs
+        annotations:
+          summary: "More than 20% of {{ $labels.task_type }} job attempts are failing"
+          description: "Jobs are being retried with backoff. Check GET /api/v1/admin/jobs/{queue}/tasks?state=retry and docs/BACKGROUND_JOBS.md."
+
+      - alert: BackgroundJobsExhausted
+        expr: sum by (task_type) (increase(background_jobs_exhausted_total[15m])) > 0
+        labels:
+          severity: critical
+          service: jobs
+        annotations:
+          summary: "{{ $labels.task_type }} jobs failed every retry and were archived"
+          description: "{{ $value | humanize }} jobs archived in 15m. Inspect with GET /api/v1/admin/jobs/{queue}/tasks?state=archived and re-run with POST .../tasks/{id}/run."
+
+      - alert: BackgroundJobsStalled
+        expr: |
+          sum(rate(background_jobs_processed_total[15m])) == 0
+          and on() sum(increase(background_jobs_processed_total[6h])) > 0
+        for: 15m
+        labels:
+          severity: warning
+          service: jobs
+        annotations:
+          summary: "No background jobs processed in 15 minutes"
+          description: "The worker may be down or disconnected from Redis while jobs keep queueing."

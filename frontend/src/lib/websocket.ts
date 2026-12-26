@@ -1,4 +1,4 @@
-export type WSStatus = "connecting" | "connected" | "disconnected" | "error";
+export type WSStatus = "connecting" | "connected" | "reconnecting" | "disconnected" | "error";
 
 /**
  * Platform WebSocket endpoint. Uses `NEXT_PUBLIC_WS_URL` when set, otherwise
@@ -294,6 +294,7 @@ export class WebSocketClient {
 
   private scheduleReconnect(): void {
     if (this.reconnectAttempts >= this.maxReconnectAttempts) return;
+    this.setStatus("reconnecting");
 
     const baseDelay =
       this.reconnectDelay * Math.pow(2, Math.min(this.reconnectAttempts, 6));

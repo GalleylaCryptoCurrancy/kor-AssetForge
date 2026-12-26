@@ -1,32 +1,44 @@
-'use client'
+import type { Metadata } from "next";
+import { assetApi } from "@/lib/asset-api";
+import AssetDetailClient from "./AssetDetailClient";
 
-import { useParams } from "next/navigation";
-import { Header } from "@/components/Header";
-import { AssetDetail } from "@/components/AssetDetail";
-import { useState, useEffect } from "react";
-import { StellarWallet, stellarService } from "@/lib/stellar";
+type Props = {
+  params: Promise<{ id: string }>;
+};
+
+export async function generateMetadata({ params }: Props): Promise<Metadata> {
+  const { id } = await params;
+
+  try {
+    const asset = await assetApi.getAssetDetail(id);
+    const title = `${asset.name} (${asset.code})`;
+    const description = asset.description || `Tokenized asset ${asset.code} on kor-AssetForge`;
+
+    return {
+      title,
+      description,
+      openGraph: {
+        title,
+        description,
+        url: `/assets/${id}`,
+        images: asset.image_url
+          ? [{ url: asset.image_url, alt: title }]
+          : undefined,
+      },
+      twitter: {
+        card: "summary_large_image",
+        title,
+        description,
+        images: asset.image_url ? [asset.image_url] : undefined,
+      },
+    };
+  } catch {
+    return {
+      title: "Asset",
+    };
+  }
+}
 
 export default function AssetDetailPage() {
-  const params = useParams();
-  const assetId = params.id as string;
-  const [wallet, setWallet] = useState<StellarWallet | undefined>();
-
-  useEffect(() => {
-    const connect = async () => {
-      try {
-        const w = await stellarService.connectWallet();
-        setWallet(w);
-      } catch {}
-    };
-    connect();
-  }, []);
-
-  return (
-    <div className="min-h-screen bg-background">
-      <Header wallet={wallet} />
-      <main className="container mx-auto px-4 py-8">
-        <AssetDetail assetId={assetId} />
-      </main>
-    </div>
-  );
+  return <AssetDetailClient />;
 }

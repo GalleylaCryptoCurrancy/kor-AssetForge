@@ -53,7 +53,12 @@ jobs:
       - name: Report backend coverage
         run: |
           cd backend
-          go tool cover -func=coverage.out | tail -n 1
+          TOTAL_COVERAGE=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub("%","",$3); print $3}')
+          echo "Total backend coverage: ${TOTAL_COVERAGE}%"
+          if awk "BEGIN {exit !(${TOTAL_COVERAGE} < 80.0)}"; then
+            echo "ERROR: Backend test coverage ${TOTAL_COVERAGE}% is below the 80% threshold"
+            exit 1
+          fi
 
       - name: Upload backend coverage
         if: always()
@@ -62,6 +67,40 @@ jobs:
           name: backend-coverage
           path: backend/coverage.out
           if-no-files-found: ignore
+
+  integration-tests:
+    name: Backend Integration Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15
+        ports:
+          - 5432:5432
+        env:
+          POSTGRES_DB: testdb
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: password
+        options: >-
+          --health-cmd "pg_isready -U postgres -d testdb" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Install deps
+        run: |
+          cd backend
+          go mod download
+
+      - name: Run PostgreSQL integration tests
+        env:
+          SQL_TEST_DATABASE_URL: postgres://postgres:password@localhost:5432/testdb?sslmode=disable
+        run: |
+          cd backend
+          go test -tags=integration ./tests/integration/... -v
 
   test-contracts:
     name: Build & Test Contracts
@@ -92,6 +131,16 @@ jobs:
       - name: Check parameterized SQL and analyzer fixtures
         run: ./scripts/check_sql_safety.sh
 
+  log-safety:
+    name: Log Safety
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for sensitive data in logging statements
+        run: |
+          chmod +x scripts/check_log_safety.sh
+          ./scripts/check_log_safety.sh
+
   build-frontend:
     name: Build Frontend
     runs-on: ubuntu-latest
@@ -115,8 +164,22 @@ jobs:
           cd frontend
           npm run lint
 
+      - name: Check frontend env schema matches .env.example
+        run: |
+          cd frontend
+          npm run check:env
+
       # Issue #421: generate Next.js 16 route types, then type-check
+      - name: Generate Next.js route types
+        env:
+          NEXT_PUBLIC_API_URL: http://localhost:8080
+        run: |
+          cd frontend
+          npm run typegen
+
       - name: Run frontend type check
+        env:
+          NEXT_PUBLIC_API_URL: http://localhost:8080
         run: |
           cd frontend
           npm run typecheck

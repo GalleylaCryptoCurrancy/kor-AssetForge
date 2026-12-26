@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -8,7 +9,36 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/parkerwinner/kor-AssetForge/models"
+	"github.com/stretchr/testify/assert"
 )
+
+type testPayload struct {
+	Email   string `json:"email" binding:"required,email"`
+	Address string `json:"address" binding:"required,stellar_address"`
+}
+
+func TestValidateBody_InvalidRequestsReturn400(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/test", ValidateBody[testPayload](), func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	// Missing required fields
+	req := httptest.NewRequest(http.MethodPost, "/test", bytes.NewBufferString(`{}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	// Invalid JSON syntax
+	reqBad := httptest.NewRequest(http.MethodPost, "/test", bytes.NewBufferString(`{invalid`))
+	reqBad.Header.Set("Content-Type", "application/json")
+	wBad := httptest.NewRecorder()
+	r.ServeHTTP(wBad, reqBad)
+	assert.Equal(t, http.StatusBadRequest, wBad.Code)
+}
+
 
 const validStellarAddress = "GCNIPSNVY5VAEAP3YNQWF7ZARHP5FZRE33XJO5CV7RET7XCZX3JGVUPE"
 
@@ -16,16 +46,17 @@ func validationRouter() *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	r.Use(ValidateRequestBody())
-	r.POST("/auth/register", ValidateJSON[models.RegisterRequest](), func(c *gin.Context) {
+	r.POST("/auth/register", ValidateBody[models.RegisterRequest](), func(c *gin.Context) {
 		// The handler can still bind the restored body itself.
 		var req models.RegisterRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
-		validated, ok := ValidatedRequest[models.RegisterRequest](c)
-		if !ok || validated.Email != req.Email {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "validated request missing"})
+		value, exists := c.Get(ValidatedBodyKey)
+		validated, ok := value.(models.RegisterRequest)
+		if !exists || !ok || validated.Email != req.Email {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "validated body missing"})
 			return
 		}
 		c.JSON(http.StatusCreated, gin.H{"email": req.Email})
@@ -48,58 +79,44 @@ func postJSON(t *testing.T, r *gin.Engine, path, body string) *httptest.Response
 	return w
 }
 
-func TestValidateJSONAcceptsValidRegisterRequest(t *testing.T) {
+func TestValidateBodyAcceptsValidRegisterRequest(t *testing.T) {
 	body := `{"stellar_address":"` + validStellarAddress + `","email":"a@example.com","username":"alice","password":"correct-horse"}`
 	w := postJSON(t, validationRouter(), "/auth/register", body)
-	if w.Code != http.StatusCreated {
-		t.Fatalf("expected 201, got %d: %s", w.Code, w.Body.String())
-	}
+	assert.Equal(t, http.StatusCreated, w.Code, w.Body.String())
 }
 
-func TestValidateJSONRejectsMissingAndInvalidFields(t *testing.T) {
+func TestValidateBodyRejectsMissingAndInvalidFields(t *testing.T) {
 	// Missing password, malformed email, bad-checksum Stellar address.
 	body := `{"stellar_address":"GCNIPSNVY5VAEAP3YNQWF7ZARHP5FZRE33XJO5CV7RET7XCZX3JGVUPA","email":"not-an-email","username":"al"}`
 	w := postJSON(t, validationRouter(), "/auth/register", body)
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
-	}
+	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 	for _, want := range []string{`"code":"validation_failed"`, `"field":"stellar_address"`, `"field":"email"`, `"field":"username"`, `"field":"password"`, "password is required"} {
-		if !strings.Contains(w.Body.String(), want) {
-			t.Fatalf("expected %s in response, got %s", want, w.Body.String())
-		}
+		assert.Contains(t, w.Body.String(), want)
 	}
 }
 
-func TestValidateJSONRejectsWrongTypeAndEmptyBody(t *testing.T) {
+func TestValidateBodyRejectsWrongTypeAndEmptyBody(t *testing.T) {
 	r := validationRouter()
 	w := postJSON(t, r, "/auth/register", `{"email":123,"password":"correct-horse"}`)
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"field":"email"`) {
-		t.Fatalf("expected 400 naming email, got %d: %s", w.Code, w.Body.String())
-	}
+	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), `"field":"email"`)
 	w = postJSON(t, r, "/auth/register", ``)
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for empty body, got %d: %s", w.Code, w.Body.String())
-	}
+	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
 }
 
 func TestValidateRequestBodyRejectsMalformedAndScalarJSON(t *testing.T) {
 	r := validationRouter()
 	for _, body := range []string{`{"email":`, `null`, `"hello"`, `42`} {
 		w := postJSON(t, r, "/action", body)
-		if w.Code != http.StatusBadRequest {
-			t.Fatalf("body %s: expected 400, got %d: %s", body, w.Code, w.Body.String())
-		}
+		assert.Equal(t, http.StatusBadRequest, w.Code, "body %s: %s", body, w.Body.String())
 	}
 }
 
 func TestValidateRequestBodyAllowsEmptyBodyAndGET(t *testing.T) {
 	r := validationRouter()
-	if w := postJSON(t, r, "/action", ``); w.Code != http.StatusOK {
-		t.Fatalf("empty POST body: expected 200, got %d: %s", w.Code, w.Body.String())
-	}
-	w := httptest.NewRecorder()
+	w := postJSON(t, r, "/action", ``)
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	w = httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/ping", nil))
-	if w.Code != http.StatusOK {
-		t.Fatalf("GET: expected 200, got %d", w.Code)
-	}
+	assert.Equal(t, http.StatusOK, w.Code)
 }

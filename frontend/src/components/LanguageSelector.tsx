@@ -23,11 +23,16 @@ const LanguageSelector: React.FC = () => {
 
   return (
     <div className="language-selector">
+      <label htmlFor="language-select" className="sr-only">
+        Language
+      </label>
       <select
+        id="language-select"
         value={locale}
         disabled={isPending}
         onChange={(e) => handleLanguageChange(e.target.value)}
-        className="language-select border rounded p-1 text-sm bg-background text-foreground"
+        aria-label="Select language"
+        className="h-9 rounded-md border border-input bg-background px-2 text-sm text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
       >
         {languages.map((lang) => (
           <option key={lang.code} value={lang.code}>

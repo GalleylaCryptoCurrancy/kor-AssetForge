@@ -1,15 +1,29 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
+import dynamic from "next/dynamic";
 import { Header } from "@/components/Header";
 import { WalletConnect } from "@/components/WalletConnect";
-import { BundleForm } from "@/components/bundles/BundleForm";
-import { BundleList, BundleRecord } from "@/components/bundles/BundleList";
-import { BundleAnalytics } from "@/components/bundles/BundleAnalytics";
+import type { BundleRecord } from "@/components/bundles/BundleList";
 import { StellarWallet } from "@/lib/stellar";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Package, PlusCircle, BarChart2 } from "lucide-react";
 import { CardGridSkeleton } from "@/components/LoadingSkeleton";
+
+const BundleForm = dynamic(
+  () => import("@/components/bundles/BundleForm").then((module) => module.BundleForm),
+  { loading: () => <CardGridSkeleton count={2} label="Loading bundle form" /> }
+);
+
+const BundleList = dynamic(
+  () => import("@/components/bundles/BundleList").then((module) => module.BundleList),
+  { loading: () => <CardGridSkeleton count={4} label="Loading bundles" /> }
+);
+
+const BundleAnalytics = dynamic(
+  () => import("@/components/bundles/BundleAnalytics").then((module) => module.BundleAnalytics),
+  { loading: () => <CardGridSkeleton count={2} label="Loading bundle analytics" /> }
+);
 
 export default function BundlesPage() {
   const [wallet, setWallet] = useState<StellarWallet | undefined>();

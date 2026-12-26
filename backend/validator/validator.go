@@ -24,10 +24,13 @@ func Init() error {
 	if err := validate.RegisterValidation("stellar_address", stellarAddress); err != nil {
 		return err
 	}
-	if err := validate.RegisterValidation("no_html", noHTML); err != nil {
+	if err := validate.RegisterValidation("asset_code", assetCode); err != nil {
 		return err
 	}
-	if err := validate.RegisterValidation("asset_code", validators.AssetCode); err != nil {
+	if err := validate.RegisterValidation("stellar_asset_code", assetCode); err != nil {
+		return err
+	}
+	if err := validate.RegisterValidation("no_html", noHTML); err != nil {
 		return err
 	}
 	if err := validate.RegisterValidation("asset_symbol", assetSymbol); err != nil {
@@ -114,7 +117,13 @@ func sanitizeValue(v reflect.Value) {
 }
 
 func stellarAddress(fl validatorpkg.FieldLevel) bool {
-	return validators.StellarAddress(fl)
+	addr, ok := fl.Field().Interface().(string)
+	return ok && validators.IsValidStellarAddress(strings.TrimSpace(addr))
+}
+
+func assetCode(fl validatorpkg.FieldLevel) bool {
+	code, ok := fl.Field().Interface().(string)
+	return ok && validators.IsValidAssetCode(code)
 }
 
 func noHTML(fl validatorpkg.FieldLevel) bool {

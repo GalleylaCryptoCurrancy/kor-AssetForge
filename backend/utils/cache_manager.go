@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/parkerwinner/kor-AssetForge/metrics"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -139,18 +140,21 @@ func (cm *CacheManager) Get(ctx context.Context, key string) ([]byte, error) {
 		entry := raw.(*l1Entry)
 		if !entry.expired() {
 			cm.Metrics.L1Hits.Add(1)
+			metrics.CacheHits.WithLabelValues("l1").Inc()
 			return cm.decompress(entry.value), nil
 		}
 		cm.l1.Delete(key)
 		cm.Metrics.Evictions.Add(1)
 	}
 	cm.Metrics.L1Misses.Add(1)
+	metrics.CacheMisses.WithLabelValues("l1").Inc()
 
 	// --- L2 (Redis) ---
 	if cm.redis != nil {
 		val, err := cm.redis.Get(ctx, key).Bytes()
 		if err == nil {
 			cm.Metrics.L2Hits.Add(1)
+			metrics.CacheHits.WithLabelValues("redis").Inc()
 			decompressed := cm.decompress(val)
 			// Backfill L1 with a short TTL so repeat reads are fast.
 			cm.l1.Store(key, &l1Entry{value: val, expiresAt: time.Now().Add(30 * time.Second)})
@@ -162,6 +166,7 @@ func (cm *CacheManager) Get(ctx context.Context, key string) ([]byte, error) {
 		}
 	}
 	cm.Metrics.L2Misses.Add(1)
+	metrics.CacheMisses.WithLabelValues("redis").Inc()
 	return nil, ErrCacheMiss
 }
 

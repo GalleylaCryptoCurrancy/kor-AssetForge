@@ -1,120 +1,78 @@
 package apperrors
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 
-	"github.com/gin-gonic/gin"
-	validatorpkg "github.com/go-playground/validator/v10"
+	"github.com/go-playground/validator/v10"
 )
 
-// FieldValidationError describes one invalid request field.
-type FieldValidationError struct {
+// FieldError represents a single field-level validation failure.
+type FieldError struct {
 	Field   string `json:"field"`
 	Tag     string `json:"tag"`
 	Message string `json:"message"`
 }
 
-// ValidationErrorResponse is the 400 body returned for invalid request
-// bodies, so clients can map errors back to fields instead of receiving a
-// generic 500 from a downstream handler or database call.
+// ValidationErrorResponse is the structured 400 Bad Request payload.
 type ValidationErrorResponse struct {
-	Error   string                 `json:"error"`
-	Message string                 `json:"message"`
-	Code    ErrorCode              `json:"code"`
-	Details []FieldValidationError `json:"details"`
+	Code    ErrorCode    `json:"code"`
+	Message string       `json:"message"`
+	Status  int          `json:"status"`
+	Errors  []FieldError `json:"errors,omitempty"`
 }
 
-// FormatValidationErrors converts a binding/validation failure into
-// per-field details. It understands go-playground ValidationErrors and the
-// encoding/json type/syntax errors produced by malformed bodies; any other
-// error becomes a single body-level detail.
-func FormatValidationErrors(err error) []FieldValidationError {
-	if err == nil {
-		return nil
+// NewValidationErrorResponse converts a validator.ValidationErrors or binding
+// error into a 400 response. (Named distinctly from NewValidationError in
+// errors.go, which builds an *AppError; Go has no overloads, so the previous
+// duplicate name did not compile.)
+func NewValidationErrorResponse(err error) ValidationErrorResponse {
+	resp := ValidationErrorResponse{
+		Code:    CodeValidationFailed,
+		Message: "Request validation failed",
+		Status:  http.StatusBadRequest,
 	}
 
-	var validationErrs validatorpkg.ValidationErrors
-	if errors.As(err, &validationErrs) {
-		details := make([]FieldValidationError, 0, len(validationErrs))
-		for _, fe := range validationErrs {
-			details = append(details, FieldValidationError{
+	var valErrs validator.ValidationErrors
+	if errors.As(err, &valErrs) {
+		resp.Errors = make([]FieldError, 0, len(valErrs))
+		for _, fe := range valErrs {
+			resp.Errors = append(resp.Errors, FieldError{
 				Field:   fe.Field(),
 				Tag:     fe.Tag(),
-				Message: validationMessage(fe),
+				Message: formatFieldMessage(fe),
 			})
 		}
-		return details
+		return resp
 	}
 
-	var typeErr *json.UnmarshalTypeError
-	if errors.As(err, &typeErr) {
-		field := typeErr.Field
-		if field == "" {
-			field = "body"
-		}
-		return []FieldValidationError{{
-			Field:   field,
-			Tag:     "type",
-			Message: fmt.Sprintf("%s must be of type %s", field, typeErr.Type),
-		}}
-	}
-
-	var syntaxErr *json.SyntaxError
-	if errors.As(err, &syntaxErr) {
-		return []FieldValidationError{{
+	if err != nil {
+		resp.Errors = []FieldError{{
 			Field:   "body",
-			Tag:     "json",
-			Message: fmt.Sprintf("request body is not valid JSON (offset %d)", syntaxErr.Offset),
+			Tag:     "invalid_json",
+			Message: err.Error(),
 		}}
 	}
-
-	return []FieldValidationError{{
-		Field:   "body",
-		Tag:     "invalid",
-		Message: err.Error(),
-	}}
+	return resp
 }
 
-func validationMessage(fe validatorpkg.FieldError) string {
-	field := fe.Field()
+func formatFieldMessage(fe validator.FieldError) string {
 	switch fe.Tag() {
 	case "required":
-		return field + " is required"
+		return fmt.Sprintf("%s is required", fe.Field())
 	case "email":
-		return field + " must be a valid email address"
+		return fmt.Sprintf("%s must be a valid email address", fe.Field())
 	case "url":
-		return field + " must be a valid URL"
+		return fmt.Sprintf("%s must be a valid URL", fe.Field())
 	case "stellar_address":
-		return field + " must be a valid Stellar address"
-	case "asset_code":
-		return field + " must be a valid Stellar asset code (1-12 alphanumeric characters)"
-	case "min":
-		return fmt.Sprintf("%s must be at least %s", field, fe.Param())
-	case "max":
-		return fmt.Sprintf("%s must be at most %s", field, fe.Param())
-	case "len":
-		return fmt.Sprintf("%s must be exactly %s characters", field, fe.Param())
-	case "gt":
-		return fmt.Sprintf("%s must be greater than %s", field, fe.Param())
-	case "gte":
-		return fmt.Sprintf("%s must be at least %s", field, fe.Param())
-	case "oneof":
-		return fmt.Sprintf("%s must be one of: %s", field, fe.Param())
+		return fmt.Sprintf("%s must be a valid Stellar Ed25519 public key", fe.Field())
+	case "stellar_asset_code", "asset_code":
+		return fmt.Sprintf("%s must be 1-12 alphanumeric characters", fe.Field())
 	default:
-		return fmt.Sprintf("%s failed %s validation", field, fe.Tag())
+		if fe.Param() != "" {
+			return fmt.Sprintf("%s failed %s (%s)", fe.Field(), fe.Tag(), fe.Param())
+		}
+		return fmt.Sprintf("%s failed %s validation", fe.Field(), fe.Tag())
 	}
-}
-
-// AbortWithValidationError writes a 400 with per-field details and aborts
-// the handler chain.
-func AbortWithValidationError(c *gin.Context, err error) {
-	c.AbortWithStatusJSON(http.StatusBadRequest, ValidationErrorResponse{
-		Error:   http.StatusText(http.StatusBadRequest),
-		Message: "request validation failed",
-		Code:    CodeValidationFailed,
-		Details: FormatValidationErrors(err),
-	})
 }

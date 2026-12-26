@@ -2,9 +2,9 @@ package validators
 
 import "testing"
 
-func TestIsStellarAddress(t *testing.T) {
+func TestIsValidStellarAddress(t *testing.T) {
 	valid := "GCNIPSNVY5VAEAP3YNQWF7ZARHP5FZRE33XJO5CV7RET7XCZX3JGVUPE"
-	if !IsStellarAddress(valid) {
+	if !IsValidStellarAddress(valid) {
 		t.Fatalf("expected %s to be valid", valid)
 	}
 	invalid := []string{
@@ -17,20 +17,20 @@ func TestIsStellarAddress(t *testing.T) {
 		valid + "A",
 	}
 	for _, addr := range invalid {
-		if IsStellarAddress(addr) {
+		if IsValidStellarAddress(addr) {
 			t.Fatalf("expected %q to be invalid", addr)
 		}
 	}
 }
 
-func TestIsAssetCode(t *testing.T) {
+func TestIsValidAssetCode(t *testing.T) {
 	for _, code := range []string{"XLM", "USDC", "A", "ABC123456789"} {
-		if !IsAssetCode(code) {
+		if !IsValidAssetCode(code) {
 			t.Fatalf("expected %q to be a valid asset code", code)
 		}
 	}
 	for _, code := range []string{"", "ABCDEFGHIJKLM", "USD-C", "USD C", "USDC!"} {
-		if IsAssetCode(code) {
+		if IsValidAssetCode(code) {
 			t.Fatalf("expected %q to be an invalid asset code", code)
 		}
 	}

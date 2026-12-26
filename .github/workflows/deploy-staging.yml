@@ -1,0 +1,47 @@
+name: Deploy staging
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-kubectl@v4
+      - uses: azure/setup-helm@v4
+      - name: Write kubeconfig
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/kube"
+          printf '%s' "$KUBE_CONFIG" > "$RUNNER_TEMP/kube/config"
+          chmod 600 "$RUNNER_TEMP/kube/config"
+      - name: Deploy backend
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          helm upgrade --install assetforge-staging helm/kor-assetforge \
+            --namespace assetforge-staging --create-namespace \
+            --values helm/kor-assetforge/values-staging.yaml \
+            --set image.tag="$IMAGE_TAG" \
+            --kubeconfig "$RUNNER_TEMP/kube/config" \
+            --wait --timeout 10m
+      - name: Trigger frontend staging deployment
+        if: ${{ vars.STAGING_FRONTEND_DEPLOY_WEBHOOK != '' }}
+        env:
+          WEBHOOK: ${{ vars.STAGING_FRONTEND_DEPLOY_WEBHOOK }}
+          REF: ${{ github.sha }}
+        run: |
+          curl --fail --location --request POST "$WEBHOOK" \
+            --header 'Content-Type: application/json' \
+            --data "{\"ref\":\"$REF\"}"
+      - name: Run staging E2E tests
+        env:
+          PLAYWRIGHT_BASE_URL: ${{ vars.STAGING_FRONTEND_URL }}
+        run: |
+          cd frontend
+          npx playwright test

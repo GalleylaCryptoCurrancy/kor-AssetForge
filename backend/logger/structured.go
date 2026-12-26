@@ -20,7 +20,6 @@ package logger
 
 import (
 	"os"
-	"strings"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -49,16 +48,7 @@ func MustNewLogger(serviceName string) *zap.Logger {
 }
 
 func levelFromEnv() zapcore.Level {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("LOG_LEVEL"))) {
-	case "debug":
-		return zapcore.DebugLevel
-	case "warn", "warning":
-		return zapcore.WarnLevel
-	case "error":
-		return zapcore.ErrorLevel
-	default:
-		return zapcore.InfoLevel
-	}
+	return ParseLevel(os.Getenv("LOG_LEVEL"))
 }
 
 // WithRequestID returns a logger enriched with request_id.
