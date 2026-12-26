@@ -219,3 +219,54 @@ func TestEmailHealthChecker_StatusTransitions(t *testing.T) {
 	assert.Equal(t, int64(1), report[provider].TotalSent)
 	assert.Equal(t, int64(3), report[provider].TotalFailures)
 }
+
+func TestEmailUsesDeliveryQueueWhenSet(t *testing.T) {
+	svc := NewFailoverEmailService(config.EmailConfig{PrimaryProvider: config.EmailProvider("custom")}, nil)
+	var delivered []*EmailMessage
+	svc.SetSender(config.EmailProvider("custom"), func(msg *EmailMessage) error {
+		delivered = append(delivered, msg)
+		return nil
+	})
+	var queued []*EmailMessage
+	svc.(interface {
+		UseDeliveryQueue(func(*EmailMessage) error)
+	}).UseDeliveryQueue(func(msg *EmailMessage) error {
+		queued = append(queued, msg)
+		return nil
+	})
+
+	if err := svc.SendVerificationEmail("a@b.co", "A", "tok"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if len(queued) != 1 || queued[0].To != "a@b.co" || queued[0].Subject != "Verify your email address" {
+		t.Fatalf("expected message on delivery queue, got %+v", queued)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if len(delivered) != 0 {
+		t.Fatalf("message must not also go to the in-process queue")
+	}
+}
+
+func TestEmailFallsBackToInProcessQueue(t *testing.T) {
+	svc := NewFailoverEmailService(config.EmailConfig{PrimaryProvider: config.EmailProvider("custom")}, nil)
+	delivered := make(chan *EmailMessage, 1)
+	svc.SetSender(config.EmailProvider("custom"), func(msg *EmailMessage) error {
+		delivered <- msg
+		return nil
+	})
+	svc.(interface {
+		UseDeliveryQueue(func(*EmailMessage) error)
+	}).UseDeliveryQueue(func(*EmailMessage) error { return errors.New("redis down") })
+
+	if err := svc.SendVerificationEmail("a@b.co", "A", "tok"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	select {
+	case msg := <-delivered:
+		if msg.To != "a@b.co" {
+			t.Fatalf("unexpected recipient %s", msg.To)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("fallback delivery did not happen")
+	}
+}

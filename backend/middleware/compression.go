@@ -3,70 +3,13 @@ package middleware
 import (
 	"compress/gzip"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/gin-gonic/gin"
+	"github.com/parkerwinner/kor-AssetForge/config"
 )
-
-// CompressionConfig controls the gzip response compression middleware.
-//
-// The zero value is not used directly; call LoadCompressionConfig for the
-// environment-backed configuration or DefaultCompressionConfig for defaults.
-type CompressionConfig struct {
-	// Enabled turns compression on or off. When false the middleware is a
-	// pass-through (it still emits "Vary: Accept-Encoding" so caches key
-	// variants correctly if compression is enabled later).
-	Enabled bool
-	// Level is a compress/gzip level: gzip.DefaultCompression (-1),
-	// gzip.BestSpeed (1) ... gzip.BestCompression (9). Out-of-range values
-	// fall back to gzip.DefaultCompression.
-	Level int
-	// MinSize is the minimum response body size in bytes before compression
-	// kicks in. Smaller bodies are sent as-is: gzip framing would not pay
-	// for itself and buffering them only adds latency.
-	MinSize int
-}
-
-// DefaultCompressionConfig returns the built-in defaults: enabled, default
-// compression level (a CPU/size balance), 1 KiB minimum body size.
-func DefaultCompressionConfig() CompressionConfig {
-	return CompressionConfig{
-		Enabled: true,
-		Level:   gzip.DefaultCompression,
-		MinSize: 1024,
-	}
-}
-
-// LoadCompressionConfig reads compression settings from the environment:
-//
-//	COMPRESSION_ENABLED   "true"/"false" (default true)
-//	COMPRESSION_LEVEL     gzip level -1..9 (default -1, i.e. default level)
-//	COMPRESSION_MIN_SIZE  minimum body bytes to compress (default 1024)
-//
-// Invalid values are ignored and the default for that setting is kept, so a
-// typo in the environment can never take the API down.
-func LoadCompressionConfig() CompressionConfig {
-	cfg := DefaultCompressionConfig()
-	if v := strings.TrimSpace(os.Getenv("COMPRESSION_ENABLED")); v != "" {
-		if parsed, err := strconv.ParseBool(v); err == nil {
-			cfg.Enabled = parsed
-		}
-	}
-	if v := strings.TrimSpace(os.Getenv("COMPRESSION_LEVEL")); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil && validGzipLevel(parsed) {
-			cfg.Level = parsed
-		}
-	}
-	if v := strings.TrimSpace(os.Getenv("COMPRESSION_MIN_SIZE")); v != "" {
-		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 0 {
-			cfg.MinSize = parsed
-		}
-	}
-	return cfg
-}
 
 func validGzipLevel(level int) bool {
 	return level == gzip.DefaultCompression || level == gzip.HuffmanOnly ||
@@ -130,7 +73,11 @@ func acceptsGzip(header string) bool {
 	return starQ > 0
 }
 
-// Compression returns middleware that gzip-compresses eligible responses.
+// GzipCompression returns middleware that gzip-compresses eligible responses.
+	//
+	// Configuration comes from config.LoadCompressionConfig (COMPRESSION_ENABLED /
+	// COMPRESSION_LEVEL / COMPRESSION_MIN_SIZE); this file owns only the
+	// compress-or-not decision and the writer.
 //
 // A response is compressed only when all of these hold:
 //   - compression is enabled and the client sent "Accept-Encoding: gzip"
@@ -148,8 +95,8 @@ func acceptsGzip(header string) bool {
 //
 // Wire it once in the router, outermost so it sees the final body:
 //
-//	router.Use(middleware.Compression(middleware.LoadCompressionConfig()))
-func Compression(cfg CompressionConfig) gin.HandlerFunc {
+//	router.Use(middleware.GzipCompression(config.LoadCompressionConfig()))
+func GzipCompression(cfg config.CompressionConfig) gin.HandlerFunc {
 	if !validGzipLevel(cfg.Level) {
 		cfg.Level = gzip.DefaultCompression
 	}
@@ -193,7 +140,7 @@ func isWebSocketUpgrade(r *http.Request) bool {
 // through gzip or flushes the buffer untouched.
 type compressionWriter struct {
 	gin.ResponseWriter
-	cfg  CompressionConfig
+	cfg  config.CompressionConfig
 	pool *sync.Pool
 
 	status      int

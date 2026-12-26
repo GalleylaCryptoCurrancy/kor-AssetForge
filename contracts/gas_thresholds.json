@@ -1,0 +1,9 @@
+{
+  "initialize": 100000,
+  "mint": 120000,
+  "transfer": 140000,
+  "create_listing": 180000,
+  "purchase": 220000,
+  "cancel_listing": 120000,
+  "max_increase_percent": 10
+}

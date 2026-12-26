@@ -387,6 +387,10 @@ impl Marketplace {
         env.storage().instance().set(&MarketplaceDataKey::Volume(asset_id), &(existing_total + total_value));
 
         Self::append_audit_entry(&env, seller, Symbol::new(&env, "listing_created"), asset_id, total_value);
+        env.events().publish(
+            (Symbol::new(&env, "listing_created"), listing_id, asset_id),
+            (seller, amount, price),
+        );
 
         listing_id
     }
@@ -451,6 +455,11 @@ impl Marketplace {
             let fee = Self::collect_fee(env.clone(), amount);
             Self::credit_referral_reward(&env, &buyer, fee);
         }
+
+        env.events().publish(
+            (Symbol::new(&env, "listing_sold"), _listing_id, asset_id),
+            (buyer.clone(), amount),
+        );
 
         // Record trade completion in reputation system if configured
         if let Some(rep_addr) = env
@@ -652,6 +661,10 @@ impl Marketplace {
             }
             listing.active = false;
             env.storage().persistent().set(&MarketplaceDataKey::Listing(listing_id), &listing);
+            env.events().publish(
+                (Symbol::new(&env, "listing_cancelled"), listing_id, asset_id),
+                seller.clone(),
+            );
         }
 
         Self::append_audit_entry(&env, seller, Symbol::new(&env, "listing_canceled"), asset_id, 0);

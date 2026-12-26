@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +25,8 @@ const (
 	EventAssetUpdated     EventType = "asset.updated"
 	EventTransactionNew   EventType = "transaction.new"
 	EventListingCreated   EventType = "listing.created"
+	EventListingUpdated   EventType = "listing.updated"
+	EventListingRemoved   EventType = "listing.removed"
 	EventMarketplaceTrade EventType = "marketplace.trade"
 	EventBatchProgress    EventType = "batch.progress"
 	EventPing             EventType = "ping"
@@ -66,6 +70,7 @@ type subscriber struct {
 	topics map[Topic]bool
 	send   chan []byte
 	done   chan struct{}
+	mu     sync.RWMutex
 }
 
 func newSubscriber(id string, conn *utils.WSConn, topics []string) *subscriber {
@@ -80,7 +85,25 @@ func newSubscriber(id string, conn *utils.WSConn, topics []string) *subscriber {
 }
 
 func (s *subscriber) matches(topic Topic) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.topics[TopicAll] || s.topics[topic]
+}
+
+func (s *subscriber) subscribe(topic Topic) {
+	s.mu.Lock()
+	delete(s.topics, TopicAll)
+	s.topics[topic] = true
+	s.mu.Unlock()
+}
+
+func (s *subscriber) unsubscribe(topic Topic) {
+	s.mu.Lock()
+	delete(s.topics, topic)
+	if len(s.topics) == 0 {
+		s.topics[TopicAll] = true
+	}
+	s.mu.Unlock()
 }
 
 // ---- singleflight (stdlib-only stampede guard used by broadcast) ------------
@@ -251,13 +274,13 @@ func BroadcastEvent(topic Topic, evType EventType, payload interface{}) {
 
 // WebSocketHandler wires WebSocket endpoints into Gin.
 type WebSocketHandler struct {
-	auth      *middleware.WSAuthValidator
+	auth       *middleware.WSAuthValidator
 	rateConfig config.WSRateLimitConfig
 }
 
 func NewWebSocketHandler(jwtSecret string, rateConfig config.WSRateLimitConfig) *WebSocketHandler {
 	return &WebSocketHandler{
-		auth:      middleware.NewWSAuthValidator(jwtSecret),
+		auth:       middleware.NewWSAuthValidator(jwtSecret),
 		rateConfig: rateConfig,
 	}
 }
@@ -271,6 +294,31 @@ func NewWebSocketHandler(jwtSecret string, rateConfig config.WSRateLimitConfig) 
 //	token  – bearer token for authentication (validated below)
 //	topics – repeated; one of: assets, transactions, marketplace, all (default)
 func (wsh *WebSocketHandler) HandleWS(c *gin.Context) {
+	origin := strings.TrimSpace(c.GetHeader("Origin"))
+	if origin != "" {
+		allowed := strings.TrimSpace(os.Getenv("WEBSOCKET_ALLOWED_ORIGINS"))
+		if allowed == "" {
+			allowed = strings.TrimSpace(os.Getenv("FRONTEND_URL"))
+		}
+		if allowed == "" {
+			if gin.Mode() == gin.ReleaseMode {
+				c.JSON(http.StatusForbidden, gin.H{"error": "origin not allowed"})
+				return
+			}
+		} else {
+			allowedOrigin := false
+			for _, item := range strings.Split(allowed, ",") {
+				if strings.TrimSpace(item) == origin {
+					allowedOrigin = true
+					break
+				}
+			}
+			if !allowedOrigin {
+				c.JSON(http.StatusForbidden, gin.H{"error": "origin not allowed"})
+				return
+			}
+		}
+	}
 	token := c.Query("token")
 	if token == "" {
 		token = c.GetHeader("Authorization")
@@ -375,9 +423,11 @@ func (wsh *WebSocketHandler) handleClientMessage(sub *subscriber, raw []byte) {
 	}
 	switch cmd.Action {
 	case "subscribe":
-		sub.topics[Topic(cmd.Topic)] = true
+		if cmd.Topic == "assets" || cmd.Topic == "transactions" || cmd.Topic == "marketplace" || cmd.Topic == "all" {
+			sub.subscribe(Topic(cmd.Topic))
+		}
 	case "unsubscribe":
-		delete(sub.topics, Topic(cmd.Topic))
+		sub.unsubscribe(Topic(cmd.Topic))
 	}
 }
 

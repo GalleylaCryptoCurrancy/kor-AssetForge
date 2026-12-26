@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/parkerwinner/kor-AssetForge/config"
 )
 
 // largeAssetListJSON builds a representative list-endpoint payload: 100 asset
@@ -52,10 +53,16 @@ func largeAssetListJSON() []byte {
 	return payload
 }
 
-func compressionTestRouter(cfg CompressionConfig, handler gin.HandlerFunc) *gin.Engine {
+// defaultCompressionConfig mirrors config.LoadCompressionConfig defaults
+// (enabled, level 5, 1 KiB) without depending on the process environment.
+func defaultCompressionConfig() config.CompressionConfig {
+	return config.CompressionConfig{Enabled: true, Level: 5, MinSize: 1024}
+}
+
+func compressionTestRouter(cfg config.CompressionConfig, handler gin.HandlerFunc) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.Use(Compression(cfg))
+	r.Use(GzipCompression(cfg))
 	r.GET("/assets", handler)
 	return r
 }
@@ -92,7 +99,7 @@ func gunzip(t *testing.T, body []byte) []byte {
 
 func TestCompressionLargeJSON(t *testing.T) {
 	payload := largeAssetListJSON()
-	r := compressionTestRouter(DefaultCompressionConfig(), jsonHandler(payload))
+	r := compressionTestRouter(defaultCompressionConfig(), jsonHandler(payload))
 	rec := doRequest(r, map[string]string{"Accept-Encoding": "gzip"})
 
 	if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
@@ -118,7 +125,7 @@ func TestCompressionLargeJSON(t *testing.T) {
 
 func TestCompressionSkipsWithoutAcceptEncoding(t *testing.T) {
 	payload := largeAssetListJSON()
-	r := compressionTestRouter(DefaultCompressionConfig(), jsonHandler(payload))
+	r := compressionTestRouter(defaultCompressionConfig(), jsonHandler(payload))
 	rec := doRequest(r, nil)
 
 	if got := rec.Header().Get("Content-Encoding"); got != "" {
@@ -147,7 +154,7 @@ func TestCompressionAcceptEncodingQValues(t *testing.T) {
 		{"identity", ""},
 	}
 	for _, tc := range cases {
-		r := compressionTestRouter(DefaultCompressionConfig(), jsonHandler(payload))
+		r := compressionTestRouter(defaultCompressionConfig(), jsonHandler(payload))
 		rec := doRequest(r, map[string]string{"Accept-Encoding": tc.header})
 		if got := rec.Header().Get("Content-Encoding"); got != tc.want {
 			t.Errorf("Accept-Encoding %q: Content-Encoding = %q, want %q", tc.header, got, tc.want)
@@ -157,7 +164,7 @@ func TestCompressionAcceptEncodingQValues(t *testing.T) {
 
 func TestCompressionSkipsSmallBody(t *testing.T) {
 	payload := []byte(`{"status":"ok"}`)
-	r := compressionTestRouter(DefaultCompressionConfig(), jsonHandler(payload))
+	r := compressionTestRouter(defaultCompressionConfig(), jsonHandler(payload))
 	rec := doRequest(r, map[string]string{"Accept-Encoding": "gzip"})
 
 	if got := rec.Header().Get("Content-Encoding"); got != "" {
@@ -173,7 +180,7 @@ func TestCompressionSkipsAlreadyCompressedTypes(t *testing.T) {
 	handler := func(c *gin.Context) {
 		c.Data(http.StatusOK, "image/png", payload)
 	}
-	r := compressionTestRouter(DefaultCompressionConfig(), handler)
+	r := compressionTestRouter(defaultCompressionConfig(), handler)
 	rec := doRequest(r, map[string]string{"Accept-Encoding": "gzip"})
 
 	if got := rec.Header().Get("Content-Encoding"); got != "" {
@@ -190,7 +197,7 @@ func TestCompressionSkipsPreEncodedResponse(t *testing.T) {
 		c.Header("Content-Encoding", "br")
 		c.Data(http.StatusOK, "application/json", payload)
 	}
-	r := compressionTestRouter(DefaultCompressionConfig(), handler)
+	r := compressionTestRouter(defaultCompressionConfig(), handler)
 	rec := doRequest(r, map[string]string{"Accept-Encoding": "gzip"})
 
 	if got := rec.Header().Get("Content-Encoding"); got != "br" {
@@ -216,7 +223,7 @@ func TestCompressionTextAndChunkedWrites(t *testing.T) {
 			_, _ = c.Writer.Write(payload[offset:end])
 		}
 	}
-	r := compressionTestRouter(DefaultCompressionConfig(), handler)
+	r := compressionTestRouter(defaultCompressionConfig(), handler)
 	rec := doRequest(r, map[string]string{"Accept-Encoding": "gzip"})
 
 	if got := rec.Header().Get("Content-Encoding"); got != "gzip" {
@@ -229,7 +236,7 @@ func TestCompressionTextAndChunkedWrites(t *testing.T) {
 
 func TestCompressionDisabledAndNoContent(t *testing.T) {
 	payload := largeAssetListJSON()
-	cfg := DefaultCompressionConfig()
+	cfg := defaultCompressionConfig()
 	cfg.Enabled = false
 	r := compressionTestRouter(cfg, jsonHandler(payload))
 	rec := doRequest(r, map[string]string{"Accept-Encoding": "gzip"})
@@ -237,7 +244,7 @@ func TestCompressionDisabledAndNoContent(t *testing.T) {
 		t.Fatalf("disabled: Content-Encoding = %q, want none", got)
 	}
 
-	r = compressionTestRouter(DefaultCompressionConfig(), func(c *gin.Context) {
+	r = compressionTestRouter(defaultCompressionConfig(), func(c *gin.Context) {
 		c.Status(http.StatusNoContent)
 	})
 	rec = doRequest(r, map[string]string{"Accept-Encoding": "gzip"})
@@ -255,7 +262,7 @@ func TestCompressionWeakensETag(t *testing.T) {
 		c.Header("ETag", `"abc123"`)
 		c.Data(http.StatusOK, "application/json", payload)
 	}
-	r := compressionTestRouter(DefaultCompressionConfig(), handler)
+	r := compressionTestRouter(defaultCompressionConfig(), handler)
 	rec := doRequest(r, map[string]string{"Accept-Encoding": "gzip"})
 
 	if got := rec.Header().Get("ETag"); got != `W/"abc123"` {
@@ -265,7 +272,7 @@ func TestCompressionWeakensETag(t *testing.T) {
 
 func TestCompressionSkipsWebSocketUpgrade(t *testing.T) {
 	payload := largeAssetListJSON()
-	r := compressionTestRouter(DefaultCompressionConfig(), jsonHandler(payload))
+	r := compressionTestRouter(defaultCompressionConfig(), jsonHandler(payload))
 	rec := doRequest(r, map[string]string{
 		"Accept-Encoding":   "gzip",
 		"Upgrade":           "websocket",
@@ -280,7 +287,7 @@ func TestLoadCompressionConfigFromEnv(t *testing.T) {
 	t.Setenv("COMPRESSION_ENABLED", "false")
 	t.Setenv("COMPRESSION_LEVEL", "1")
 	t.Setenv("COMPRESSION_MIN_SIZE", "512")
-	cfg := LoadCompressionConfig()
+	cfg := config.LoadCompressionConfig()
 	if cfg.Enabled || cfg.Level != 1 || cfg.MinSize != 512 {
 		t.Fatalf("config = %+v, want disabled/level 1/min 512", cfg)
 	}
@@ -288,15 +295,15 @@ func TestLoadCompressionConfigFromEnv(t *testing.T) {
 	t.Setenv("COMPRESSION_ENABLED", "not-a-bool")
 	t.Setenv("COMPRESSION_LEVEL", "99")
 	t.Setenv("COMPRESSION_MIN_SIZE", "-5")
-	cfg = LoadCompressionConfig()
-	if cfg != DefaultCompressionConfig() {
-		t.Fatalf("invalid env: config = %+v, want defaults %+v", cfg, DefaultCompressionConfig())
+	cfg = config.LoadCompressionConfig()
+	if cfg != defaultCompressionConfig() {
+		t.Fatalf("invalid env: config = %+v, want defaults %+v", cfg, defaultCompressionConfig())
 	}
 }
 
 func BenchmarkCompressionLargeJSON(b *testing.B) {
 	payload := largeAssetListJSON()
-	r := compressionTestRouter(DefaultCompressionConfig(), jsonHandler(payload))
+	r := compressionTestRouter(defaultCompressionConfig(), jsonHandler(payload))
 	b.SetBytes(int64(len(payload)))
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {

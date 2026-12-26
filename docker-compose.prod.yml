@@ -217,7 +217,7 @@ services:
         export REDIS_URL="redis://:$$(cat /run/secrets/redis_password)@redis:6379";
         export JWT_SECRET="$$(cat /run/secrets/jwt_secret)";
         export BACKUP_ENCRYPTION_KEY="$$(cat /run/secrets/backup_encryption_key)";
-        exec /root/main;
+        exec /app/assetforge-api;
     ports:
       - "${API_PORT:-8080}:8080"
     networks:

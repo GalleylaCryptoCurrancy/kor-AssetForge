@@ -7,11 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
-	"log"
 	"net/http"
 	"os"
 
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
+
 	"github.com/parkerwinner/kor-AssetForge/apperrors"
 	"github.com/parkerwinner/kor-AssetForge/models"
 	"github.com/parkerwinner/kor-AssetForge/validator"
@@ -75,13 +76,16 @@ func (h *WebhookHandler) HandleStellarEvent(c *gin.Context) {
 
 	// 2. Idempotency Check
 	// In a real app, we would store event IDs in a separate table
-	log.Printf("Processing Stellar event: %s (Type: %s)", event.ID, event.Type)
+	Logger.Info("processing Stellar event",
+		zap.String("event_id", event.ID),
+		zap.String("event_type", event.Type),
+	)
 
 	// 3. Parse and Process Event
 	// Filter for Soroban events (topics are used to identify the event type)
 	if len(event.Topic) > 0 {
 		eventType := event.Topic[0]
-		
+
 		switch eventType {
 		case "minted":
 			h.processMintEvent(event)
@@ -90,7 +94,7 @@ func (h *WebhookHandler) HandleStellarEvent(c *gin.Context) {
 		case "transfer":
 			h.processTransferEvent(event)
 		default:
-			log.Printf("Ignoring unknown event type: %s", eventType)
+			Logger.Info("ignoring unknown Stellar event type", zap.String("event_type", eventType))
 		}
 	}
 
@@ -100,21 +104,21 @@ func (h *WebhookHandler) HandleStellarEvent(c *gin.Context) {
 func (h *WebhookHandler) processMintEvent(event StellarEvent) {
 	// Sync asset status in DB
 	// Extract asset ID or symbol from topic/value
-	log.Printf("Syncing asset status for contract: %s", event.ContractID)
-	
+	Logger.Info("syncing asset status for contract", zap.String("contract_id", event.ContractID))
+
 	var asset models.Asset
 	if err := h.db.Where("contract_id = ?", event.ContractID).First(&asset).Error; err == nil {
 		h.db.Model(&asset).Update("verified", true)
-		log.Printf("Asset %s marked as verified on-chain", asset.Symbol)
+		Logger.Info("asset marked as verified on-chain", zap.String("symbol", asset.Symbol))
 	}
 }
 
 func (h *WebhookHandler) processListingEvent(event StellarEvent) {
-	log.Printf("New marketplace listing detected on-chain for contract: %s", event.ContractID)
+	Logger.Info("new marketplace listing detected on-chain", zap.String("contract_id", event.ContractID))
 }
 
 func (h *WebhookHandler) processTransferEvent(event StellarEvent) {
-	log.Printf("Asset transfer detected on-chain for contract: %s", event.ContractID)
+	Logger.Info("asset transfer detected on-chain", zap.String("contract_id", event.ContractID))
 }
 
 func verifySignature(payload []byte, signature, secret string) bool {

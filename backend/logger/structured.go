@@ -1,6 +1,9 @@
 package logger
 
-// Central structured-logging factory (issue #318).
+// Central structured-logging factory (issue #318, also closes #490: zap's
+// NewProductionConfig below already encodes JSON by default, and the two
+// remaining ad-hoc loggers in handlers/middleware.go and
+// apperrors/middleware.go already use the same ProductionConfig).
 //
 // Today zap loggers are built ad-hoc in handlers/middleware.go and
 // apperrors/middleware.go with divergent configs and no trace/request
@@ -17,7 +20,6 @@ package logger
 
 import (
 	"os"
-	"strings"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -46,16 +48,7 @@ func MustNewLogger(serviceName string) *zap.Logger {
 }
 
 func levelFromEnv() zapcore.Level {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("LOG_LEVEL"))) {
-	case "debug":
-		return zapcore.DebugLevel
-	case "warn", "warning":
-		return zapcore.WarnLevel
-	case "error":
-		return zapcore.ErrorLevel
-	default:
-		return zapcore.InfoLevel
-	}
+	return ParseLevel(os.Getenv("LOG_LEVEL"))
 }
 
 // WithRequestID returns a logger enriched with request_id.

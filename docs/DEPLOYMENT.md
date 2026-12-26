@@ -1,5 +1,20 @@
 # Backend deployment configuration
 
+## Environments
+
+`main` merges trigger `.github/workflows/deploy-staging.yml`. The staging job
+deploys the backend Helm release to `assetforge-staging`, may trigger the
+configured frontend staging deployment webhook, and runs Playwright against
+`STAGING_FRONTEND_URL`. Production uses
+`.github/workflows/deploy-production.yml`; the GitHub `production` environment
+must require the appropriate reviewers and is the manual approval gate.
+
+Configure the staging environment variables `STAGING_FRONTEND_URL` and
+optional `STAGING_FRONTEND_DEPLOY_WEBHOOK`, plus production variables
+`PRODUCTION_API_URL` and `PRODUCTION_FRONTEND_URL`. Both environments require
+`KUBE_CONFIG`. The production workflow deploys the selected image tag and runs
+API/frontend smoke checks. See [Rollback](ROLLBACK.md).
+
 Use Go 1.25 or newer and a PostgreSQL database. From the repository root,
 copy `backend/.env.example` to `backend/.env` and fill in the database and
 network settings. Never commit the populated file.

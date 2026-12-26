@@ -336,3 +336,36 @@ fn test_double_propose_panics() {
     client.propose_upgrade(&admin, &dummy_hash(&env, 1));
     client.propose_upgrade(&admin, &dummy_hash(&env, 2));
 }
+
+#[test]
+#[should_panic(expected = "upgrade signer threshold not reached")]
+fn test_upgrade_requires_configured_multisig_approvals() {
+    let (env, id, admin) = setup(0);
+    let client = UpgradabilityClient::new(&env, &id);
+    let signer_a = Address::generate(&env);
+    let signer_b = Address::generate(&env);
+    let mut signers = soroban_sdk::Vec::new(&env);
+    signers.push_back(signer_a.clone());
+    signers.push_back(signer_b);
+    client.set_upgrade_multisig(&admin, &signers, &2);
+    client.propose_upgrade(&admin, &dummy_hash(&env, 1));
+    client.sign_upgrade(&signer_a);
+    client.execute_upgrade_dry_run(&admin);
+}
+
+#[test]
+fn test_upgrade_succeeds_with_multisig_threshold() {
+    let (env, id, admin) = setup(0);
+    let client = UpgradabilityClient::new(&env, &id);
+    let signer_a = Address::generate(&env);
+    let signer_b = Address::generate(&env);
+    let mut signers = soroban_sdk::Vec::new(&env);
+    signers.push_back(signer_a.clone());
+    signers.push_back(signer_b.clone());
+    client.set_upgrade_multisig(&admin, &signers, &2);
+    client.propose_upgrade(&admin, &dummy_hash(&env, 1));
+    client.sign_upgrade(&signer_a);
+    client.sign_upgrade(&signer_b);
+    client.execute_upgrade_dry_run(&admin);
+    assert_eq!(client.get_version(), 2);
+}

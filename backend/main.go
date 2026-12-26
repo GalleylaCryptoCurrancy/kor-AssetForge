@@ -3,11 +3,15 @@ package main
 import (
 	"context"
 	"log"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
+	"github.com/redis/go-redis/v9"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	swaggerFiles "github.com/swaggo/files"
 	ginSwagger "github.com/swaggo/gin-swagger"
@@ -21,13 +25,21 @@ import (
 	handlersv2 "github.com/parkerwinner/kor-AssetForge/handlers/v2"
 	versionhandler "github.com/parkerwinner/kor-AssetForge/handlers/version"
 	"github.com/parkerwinner/kor-AssetForge/handlers/webhooks"
+	"github.com/parkerwinner/kor-AssetForge/jobs"
+	"github.com/parkerwinner/kor-AssetForge/jobs/tasks"
 	"github.com/parkerwinner/kor-AssetForge/middleware"
 	"github.com/parkerwinner/kor-AssetForge/models"
 	"github.com/parkerwinner/kor-AssetForge/monitoring"
 	"github.com/parkerwinner/kor-AssetForge/services"
+	"github.com/parkerwinner/kor-AssetForge/services/compliance"
 	"github.com/parkerwinner/kor-AssetForge/utils"
 	"github.com/parkerwinner/kor-AssetForge/validator"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	swaggerFiles "github.com/swaggo/files"
+	ginSwagger "github.com/swaggo/gin-swagger"
+	"github.com/ulule/limiter/v3"
 	"golang.org/x/time/rate"
+	"gorm.io/gorm"
 )
 
 // @title kor-AssetForge API
@@ -92,6 +104,10 @@ func main() {
 
 	// Initialize advanced cache manager (wraps Redis with L1 + metrics)
 	cacheManager := utils.NewCacheManager(redisClient)
+	if err := utils.RegisterUserCacheInvalidation(db, cacheManager); err != nil {
+		log.Printf("Warning: user cache invalidation disabled: %v", err)
+	}
+	profileCache := middleware.UserHTTPCache(cacheManager, constants.UserProfileCacheTTLMinutes*time.Minute)
 
 	// Warm common cache entries on startup
 	go cacheManager.Warm(context.Background(), config.WarmCacheEntries(db))
@@ -125,6 +141,7 @@ func main() {
 		BcryptCost:           config.EnvIntOrDefault("BCRYPT_COST", 12),
 	}
 	emailService := services.NewEmailServiceFromEnv()
+	worker := startJobWorker(db, redisClient, emailService)
 	reportScheduler := services.NewReportSchedulerService(db, emailService)
 	if err := reportScheduler.Start(context.Background()); err != nil {
 		log.Printf("Warning: report scheduler failed to start: %v", err)
@@ -164,7 +181,7 @@ func main() {
 		middleware.RequireJSON(),
 		middleware.RateLimit(constants.GlobalRateLimit, constants.GlobalRateLimitWindowMinutes*time.Minute),
 		middleware.CSRFProtection(os.Getenv("CSRF_SECRET")),
-		middleware.VersionFromPath(), // attach api_version to every request context (#124)
+		middleware.VersionFromPath(),         // attach api_version to every request context (#124)
 		middleware.EnforcePaginationLimits(), // reject oversized page sizes (#302)
 		middleware.AuditMiddleware(auditService),
 	)
@@ -225,7 +242,7 @@ func main() {
 		adminGroup := protected.Group("")
 		adminGroup.Use(authMiddleware.RequireRole(models.RoleAdmin))
 		{
-			protected.GET("/profile", authHandler.GetProfile)
+			protected.GET("/profile", profileCache, authHandler.GetProfile)
 			protected.POST("/logout", authHandler.Logout)
 
 			// 2FA routes
@@ -357,6 +374,7 @@ func main() {
 			middleware.InvalidateOnWriteTags(cacheManager, "asset"),
 			assetHandler.TransferAsset)
 		v1.GET("/transactions", assetHandler.ListTransactions)
+		v1.GET("/marketplace/listings", assetHandler.ListMarketplaceListings)
 
 		// Search routes (#57)
 		searchBackend, searchErr := services.NewESSearchBackend(os.Getenv("ELASTICSEARCH_URL"), db)
@@ -364,6 +382,7 @@ func main() {
 			log.Printf("Warning: Elasticsearch disabled: %v", searchErr)
 			searchBackend = services.NewDBSearchBackend(db)
 		}
+		assetHandler.SetSearchIndex(searchBackend)
 		searchHandler := handlers.NewSearchHandler(searchBackend)
 		v1.GET("/search/assets", searchHandler.Search)
 		v1.GET("/search/suggestions", searchHandler.Suggest)
@@ -399,6 +418,14 @@ func main() {
 
 		// KYC / AML routes (#55)
 		kycHandler := handlers.NewKYCHandler(db, nil, emailService, nil) // nil, nil = mock KYC provider, AML provider from env
+		if worker != nil {
+			kycHandler.SetJobQueue(worker.Client)
+			jobsHandler := handlers.NewJobsHandler(worker.Inspector)
+			adminGroup.GET("/admin/jobs", jobsHandler.ListQueues)
+			adminGroup.GET("/admin/jobs/:queue/tasks", jobsHandler.ListTasks)
+			adminGroup.GET("/admin/jobs/:queue/tasks/:id", jobsHandler.GetTask)
+			adminGroup.POST("/admin/jobs/:queue/tasks/:id/run", jobsHandler.RunTask)
+		}
 		v1.POST("/kyc/submit", kycHandler.SubmitKYC)
 		v1.GET("/kyc/status", kycHandler.GetKYCStatus)
 		v1.POST("/kyc/documents", kycHandler.UploadDocument)
@@ -667,7 +694,7 @@ func main() {
 		v2Protected := v2.Group("")
 		v2Protected.Use(authMiddleware.JWTAuth())
 		{
-			v2Protected.GET("/profile", authHandler.GetProfile)
+			v2Protected.GET("/profile", profileCache, authHandler.GetProfile)
 			v2Protected.POST("/logout", authHandler.Logout)
 
 			v2ReportHandler := handlers.NewReportHandler(reportScheduler)
@@ -720,8 +747,63 @@ func main() {
 	}
 
 	log.Printf("Starting server on port %s", port)
-	if err := r.Run(":" + port); err != nil {
+	// Explicit timeouts (#484): Gin's default Run() uses http.Server zero
+	// values, i.e. no read/write/idle timeout, so a slow or stalled client
+	// can hold a connection (and its goroutine/DB conn) open indefinitely.
+	srv := &http.Server{
+		Addr:         ":" + port,
+		Handler:      r,
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 60 * time.Second,
+		IdleTimeout:  120 * time.Second,
+	}
+	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("Failed to start server: %v", err)
 	}
+}
+
+// startJobWorker runs the Redis-backed background job worker next to the HTTP
+// server (docs/BACKGROUND_JOBS.md). Without Redis it returns nil and work runs
+// inline as before. JOB_WORKER_DISABLED=true keeps enqueueing but leaves
+// processing to a separately deployed worker.
+func startJobWorker(db *gorm.DB, redisClient *redis.Client, emailService services.FailoverEmailService) *jobs.Worker {
+	if redisClient == nil {
+		log.Printf("Background jobs disabled: Redis unavailable")
+		return nil
+	}
+	worker := jobs.NewWorker(redisClient)
+	screener := &compliance.AMLScreener{DB: db, Provider: services.NewAMLScreeningProvider(config.LoadComplianceConfig())}
+	worker.Handle(tasks.TypeAMLScreen, tasks.HandleAMLScreen(screener))
+	worker.Handle(tasks.TypeEmailDeliver, tasks.HandleEmailDeliver(emailService))
+	if queued, ok := emailService.(interface {
+		UseDeliveryQueue(func(*services.EmailMessage) error)
+	}); ok {
+		queued.UseDeliveryQueue(func(msg *services.EmailMessage) error {
+			task, err := tasks.NewEmailDeliverTask(msg)
+			if err == nil {
+				_, err = worker.Client.Enqueue(task)
+			}
+			return err
+		})
+	}
+
+	if os.Getenv("JOB_WORKER_DISABLED") == "true" {
+		log.Printf("Background job processing disabled in this process; enqueue only")
+		return worker
+	}
+	if err := worker.Start(); err != nil {
+		log.Printf("Warning: background job worker failed to start: %v", err)
+		return worker
+	}
+	go func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+		<-sig
+		log.Printf("Draining background jobs before exit")
+		worker.Shutdown()
+		os.Exit(0)
+	}()
+	log.Printf("Background job worker started")
+	return worker
 }
 

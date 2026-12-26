@@ -4,6 +4,7 @@
 package graphql
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -13,6 +14,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
+	"github.com/parkerwinner/kor-AssetForge/eventstore"
+	"github.com/parkerwinner/kor-AssetForge/handlers"
 	"github.com/parkerwinner/kor-AssetForge/models"
 	"github.com/parkerwinner/kor-AssetForge/services"
 )
@@ -76,6 +79,16 @@ func (h *Handler) resolve(query string, vars map[string]interface{}) (interface{
 	q = strings.TrimPrefix(q, "{")
 
 	switch {
+	case strings.Contains(q, "marketplacelistings") || strings.Contains(q, "listings"):
+		return h.resolveListings(vars)
+	case strings.Contains(q, "createmarketplacelisting"):
+		return h.resolveCreateListing(vars)
+	case strings.Contains(q, "updatemarketplacelisting"):
+		return h.resolveUpdateListing(vars)
+	case strings.Contains(q, "createasset"):
+		return h.resolveCreateAsset(vars)
+	case strings.Contains(q, "updateasset"):
+		return h.resolveUpdateAsset(vars)
 	case strings.Contains(q, "assetssummary") || strings.Contains(q, "analyticssummary"):
 		return h.resolveAnalytics()
 	case strings.Contains(q, "assets(") || strings.Contains(q, "assets ("):
@@ -292,6 +305,160 @@ func (h *Handler) resolveAnalytics() (interface{}, []gin.H) {
 		"activeListings":    activeListings,
 		"reportGeneratedAt": time.Now().Format(time.RFC3339),
 	}}, nil
+}
+
+func inputMap(vars map[string]interface{}) map[string]interface{} {
+	if input, ok := vars["input"].(map[string]interface{}); ok {
+		return input
+	}
+	return vars
+}
+
+func (h *Handler) resolveListings(vars map[string]interface{}) (interface{}, []gin.H) {
+	var listings []models.Listing
+	query := h.DB.Preload("Asset").Where("active = ?", true)
+	if assetID, ok := toInt(vars["assetId"]); ok {
+		query = query.Where("asset_id = ?", assetID)
+	}
+	if err := query.Order("created_at DESC").Limit(100).Find(&listings).Error; err != nil {
+		return nil, []gin.H{{"message": "failed to fetch marketplace listings"}}
+	}
+	result := make([]gin.H, 0, len(listings))
+	for _, listing := range listings {
+		result = append(result, gin.H{
+			"id": fmt.Sprintf("%d", listing.ID), "assetId": fmt.Sprintf("%d", listing.AssetID),
+			"sellerAddress": listing.SellerAddr, "amount": listing.Amount,
+			"pricePerUnit": listing.PricePerUnit, "active": listing.Active,
+		})
+	}
+	return gin.H{"marketplaceListings": result}, nil
+}
+
+func (h *Handler) resolveCreateAsset(vars map[string]interface{}) (interface{}, []gin.H) {
+	input := inputMap(vars)
+	name, _ := input["name"].(string)
+	symbol, _ := input["symbol"].(string)
+	assetType, _ := input["assetType"].(string)
+	owner, _ := input["ownerAddress"].(string)
+	supply, _ := toInt(input["totalSupply"])
+	if name == "" || symbol == "" || assetType == "" || supply <= 0 {
+		return nil, []gin.H{{"message": "invalid asset input"}}
+	}
+	asset := models.Asset{Name: name, Symbol: strings.ToUpper(symbol), AssetType: assetType,
+		OwnerAddress: owner, TotalSupply: int64(supply)}
+	store := eventstore.New(h.DB)
+	err := h.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&asset).Error; err != nil {
+			return err
+		}
+		store = eventstore.New(tx)
+		_, err := store.Append(context.Background(), asset.ID, models.AssetCreated, map[string]any{
+			"name": name, "symbol": asset.Symbol, "asset_type": assetType,
+			"owner_address": owner, "total_supply": supply,
+		}, nil, "")
+		return err
+	})
+	if err != nil {
+		return nil, []gin.H{{"message": "failed to create asset"}}
+	}
+	handlers.BroadcastEvent(handlers.TopicAssets, handlers.EventAssetCreated, gin.H{"assetId": asset.ID})
+	return gin.H{"createAsset": assetNode{ID: fmt.Sprintf("%d", asset.ID), Name: asset.Name,
+		Symbol: asset.Symbol, AssetType: asset.AssetType, Status: "inactive",
+		TotalSupply: fmt.Sprintf("%d", asset.TotalSupply), CreatedAt: asset.CreatedAt.Format(time.RFC3339)}}, nil
+}
+
+func (h *Handler) resolveUpdateAsset(vars map[string]interface{}) (interface{}, []gin.H) {
+	input := inputMap(vars)
+	id, ok := toInt(input["id"])
+	if !ok {
+		return nil, []gin.H{{"message": "asset id required"}}
+	}
+	var asset models.Asset
+	if err := h.DB.First(&asset, id).Error; err != nil {
+		return gin.H{"updateAsset": nil}, nil
+	}
+	if name, ok := input["name"].(string); ok {
+		asset.Name = name
+	}
+	if metadata, ok := input["metadata"].(string); ok {
+		asset.Metadata = metadata
+	}
+	store := eventstore.New(h.DB)
+	err := h.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Save(&asset).Error; err != nil {
+			return err
+		}
+		store = eventstore.New(tx)
+		_, err := store.Append(context.Background(), asset.ID, models.MetadataUpdated,
+			map[string]any{"metadata": asset.Metadata, "name": asset.Name}, nil, "")
+		return err
+	})
+	if err != nil {
+		return nil, []gin.H{{"message": "failed to update asset"}}
+	}
+	handlers.BroadcastEvent(handlers.TopicAssets, handlers.EventAssetUpdated, gin.H{"assetId": asset.ID})
+	return gin.H{"updateAsset": assetNode{ID: fmt.Sprintf("%d", asset.ID), Name: asset.Name,
+		Symbol: asset.Symbol, AssetType: asset.AssetType, Status: "active",
+		TotalSupply: fmt.Sprintf("%d", asset.TotalSupply), CreatedAt: asset.CreatedAt.Format(time.RFC3339)}}, nil
+}
+
+func (h *Handler) resolveCreateListing(vars map[string]interface{}) (interface{}, []gin.H) {
+	input := inputMap(vars)
+	assetID, _ := toInt(input["assetId"])
+	amount, _ := toInt(input["amount"])
+	price, _ := toInt(input["pricePerUnit"])
+	seller, _ := input["sellerAddress"].(string)
+	if assetID <= 0 || amount <= 0 || price <= 0 {
+		return nil, []gin.H{{"message": "invalid listing input"}}
+	}
+	listing := models.Listing{AssetID: uint(assetID), SellerAddr: seller, Amount: int64(amount), PricePerUnit: int64(price), Active: true}
+	err := h.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&listing).Error; err != nil {
+			return err
+		}
+		_, err := eventstore.New(tx).Append(context.Background(), listing.AssetID, models.PriceUpdated,
+			map[string]any{"listing_id": listing.ID, "price_per_unit": listing.PricePerUnit}, nil, "")
+		return err
+	})
+	if err != nil {
+		return nil, []gin.H{{"message": "failed to create listing"}}
+	}
+	handlers.BroadcastEvent(handlers.TopicMarketplace, handlers.EventListingCreated, gin.H{"listingId": listing.ID, "assetId": listing.AssetID})
+	return gin.H{"createMarketplaceListing": gin.H{"id": fmt.Sprintf("%d", listing.ID), "assetId": fmt.Sprintf("%d", listing.AssetID), "active": true}}, nil
+}
+
+func (h *Handler) resolveUpdateListing(vars map[string]interface{}) (interface{}, []gin.H) {
+	input := inputMap(vars)
+	id, ok := toInt(input["id"])
+	if !ok {
+		return nil, []gin.H{{"message": "listing id required"}}
+	}
+	var listing models.Listing
+	if err := h.DB.First(&listing, id).Error; err != nil {
+		return gin.H{"updateMarketplaceListing": nil}, nil
+	}
+	if active, ok := input["active"].(bool); ok {
+		listing.Active = active
+	}
+	err := h.DB.Transaction(func(tx *gorm.DB) error {
+		if price, ok := toInt(input["pricePerUnit"]); ok {
+			listing.PricePerUnit = int64(price)
+		}
+		if err := tx.Save(&listing).Error; err != nil {
+			return err
+		}
+		if _, ok := input["pricePerUnit"]; ok {
+			_, err := eventstore.New(tx).Append(context.Background(), listing.AssetID, models.PriceUpdated,
+				map[string]any{"listing_id": listing.ID, "price_per_unit": listing.PricePerUnit}, nil, "")
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, []gin.H{{"message": "failed to update listing"}}
+	}
+	handlers.BroadcastEvent(handlers.TopicMarketplace, handlers.EventListingUpdated, gin.H{"listingId": listing.ID, "assetId": listing.AssetID, "active": listing.Active})
+	return gin.H{"updateMarketplaceListing": gin.H{"id": fmt.Sprintf("%d", listing.ID), "assetId": fmt.Sprintf("%d", listing.AssetID), "active": listing.Active}}, nil
 }
 
 func toInt(v interface{}) (int, bool) {

@@ -1,0 +1,60 @@
+name: E2E Staging Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      staging_url:
+        description: "Staging base URL to test against"
+        required: false
+        default: "http://127.0.0.1:3000"
+  push:
+    branches: [ main ]
+    paths:
+      - "frontend/**"
+      - ".github/workflows/e2e.yml"
+
+jobs:
+  e2e-staging:
+    name: Playwright E2E Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'frontend/package-lock.json'
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+
+      - name: Build frontend
+        working-directory: frontend
+        env:
+          NEXT_PUBLIC_API_URL: ${{ vars.STAGING_API_URL || 'http://localhost:8080' }}
+        run: npm run build
+
+      - name: Run Playwright E2E tests
+        working-directory: frontend
+        env:
+          CI: 'true'
+          PORT: 3000
+          PLAYWRIGHT_BASE_URL: ${{ inputs.staging_url || vars.STAGING_FRONTEND_URL || '' }}
+          NEXT_PUBLIC_API_URL: ${{ vars.STAGING_API_URL || 'http://localhost:8080' }}
+        run: npx playwright test
+
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e-report
+          path: frontend/playwright-report
+          if-no-files-found: ignore

@@ -9,9 +9,12 @@ import {
 } from 'react-native';
 import { useQuery } from 'react-query';
 import api from '../../services/api';
+import ShareButton from '../../components/ShareButton';
+import { useHaptics } from '../../hooks/useHaptics';
 
 export default function DetailScreen({ route, navigation }) {
   const { assetId } = route.params;
+  const haptics = useHaptics();
 
   const { data: asset, isLoading } = useQuery(
     ['asset', assetId],
@@ -76,14 +79,27 @@ export default function DetailScreen({ route, navigation }) {
       <View style={styles.actionSection}>
         <TouchableOpacity
           style={styles.buyButton}
-          onPress={() => navigation.navigate('Trade', { assetId })}
+          onPress={() => {
+            haptics.trigger('impactLight');
+            navigation.navigate('Trade', { assetId });
+          }}
         >
           <Text style={styles.buttonText}>Buy Asset</Text>
         </TouchableOpacity>
 
-        <TouchableOpacity style={styles.sellButton}>
+        <TouchableOpacity
+          style={styles.sellButton}
+          onPress={() => haptics.trigger('selection')}
+        >
           <Text style={styles.buttonTextSecondary}>View Listings</Text>
         </TouchableOpacity>
+        <ShareButton
+          content={{
+            title: asset.name,
+            description: asset.description,
+            url: `https://assetforge.com/asset/${assetId}`,
+          }}
+        />
       </View>
     </ScrollView>
   );

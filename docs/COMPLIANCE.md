@@ -107,3 +107,23 @@ unique constraint on `(address, rule_type)`.
   admin privileges.
 - Unfreezing an account does not re-add it to the whitelist. Re-whitelist it
   explicitly if whitelist enforcement is enabled.
+
+## Emergency Pause Mechanism
+
+`AssetToken` also provides a contract-level emergency pause for regulatory
+halts, security incidents, or compliance investigations:
+
+- `pause(caller)` / `unpause(caller)` — toggles the contract `Paused` flag and
+  emits `Paused` and `Unpaused` events.
+- **Blocked operations while paused:** `transfer`, `batch_transfer`, `mint`, and
+  `mint_fractional` revert with `"contract is paused"`.
+- **Unblocked admin operations:** compliance and recovery actions
+  (`add_to_whitelist`, `add_to_blacklist`, `emergency_freeze_account`,
+  `set_concentration_limit`, `emergency_recover`, `unpause`) remain operational
+  while paused so administrators can remediate issues before resuming.
+- **Multi-sig enforcement:** both `pause` and `unpause` use
+  `require_admin_or_multisig`. Once `set_multisig` is configured, only the
+  multi-sig contract can pause or unpause.
+- **Unpause time-lock:** `unpause` records `LastUnpauseTime`. Calling `pause`
+  again before `PauseCooldown` (default `3600` seconds, configurable via
+  `set_pause_cooldown`) elapses is rejected to prevent immediate re-pause abuse.

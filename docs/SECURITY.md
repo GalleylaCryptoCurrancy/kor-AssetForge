@@ -56,3 +56,26 @@ allowed to make credentialed cross-origin requests (`Access-Control-Allow-Creden
 Wildcard `*` origins are rejected. In non-release builds without `FRONTEND_URL`,
 `http://localhost:3000` is allowed by default; in production (`GIN_MODE=release`),
 set `FRONTEND_URL` explicitly to your deployed frontend origin.
+
+## Application logging security
+
+All backend logs are emitted as structured JSON (`zap`) to `stdout`, controlled by
+`LOG_LEVEL` (`debug`, `info`, `warn`, `error`; default `info`).
+
+### Prohibited log data
+
+Never log:
+- JWT access or refresh tokens, session tokens, or `Authorization` / `Cookie` / `X-API-Key` / `X-CSRF-Token` headers
+- User passwords, password hashes, OTPs, or reset/verification tokens
+- Stellar secret keys (`S...`), private keys, mnemonics, or signing secrets
+- Unmasked email bodies, phone numbers, or other raw PII
+
+### Sanitization utilities
+
+Use the helpers in `backend/logger/logger.go` and `middleware.SanitizedRequestLogger`:
+- `logger.MaskEmail` masks email addresses (`elena@domain.com` -> `e***@domain.com`)
+- `logger.MaskPhone` masks phone numbers (`+15551234567` -> `***4567`)
+- `logger.MaskToken` / `logger.RedactSensitive` / `logger.SafeField` redact credentials and secrets
+- `logger.SanitizeHeaders`, `logger.SanitizeQuery`, `logger.SanitizeJSON` redact sensitive HTTP request/response data
+
+Run `./scripts/check_log_safety.sh` (also enforced in CI) to verify no banned secret patterns are logged.
