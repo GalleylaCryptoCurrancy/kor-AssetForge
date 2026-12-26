@@ -67,3 +67,6 @@ jest.mock('react-native-vector-icons/MaterialIcons', () => {
   const MockIcon = (props) => React.createElement(Text, props, props.name);
   return { __esModule: true, default: MockIcon };
 });
+
+// Ionicons (used by App.tsx) as an inert string component, as on main.
+jest.mock('react-native-vector-icons/Ionicons', () => 'Icon');

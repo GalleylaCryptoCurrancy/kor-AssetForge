@@ -4,6 +4,9 @@ import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { View, ActivityIndicator } from 'react-native';
 import Icon from 'react-native-vector-icons/Ionicons';
+import { QueryClient, QueryClientProvider } from 'react-query';
+import SplashScreen from 'react-native-splash-screen';
+import OfflineIndicator from './components/OfflineIndicator';
 
 // Screens
 import LoginScreen from './screens/auth/LoginScreen';
@@ -14,6 +17,7 @@ import WalletScreen from './screens/wallet/WalletScreen';
 import TradeScreen from './screens/trade/TradeScreen';
 import PortfolioScreen from './screens/portfolio/PortfolioScreen';
 import ProfileScreen from './screens/profile/ProfileScreen';
+import QRScanner from './screens/QRScanner';
 
 // Store
 import { useAuthStore } from './store/authStore';
@@ -23,6 +27,7 @@ import { useBiometrics } from './hooks/useBiometrics';
 import { linking } from './navigation/linking';
 
 const Stack = createNativeStackNavigator();
+const queryClient = new QueryClient();
 const Tab = createBottomTabNavigator();
 
 // Auth Stack
@@ -105,6 +110,20 @@ function AppTabs() {
           title: 'Profile',
         }}
       />
+      <Tab.Screen
+        name="QR"
+        component={QRScanner}
+        options={{
+          title: 'QR Codes',
+          tabBarIcon: ({ focused, color, size }) => (
+            <Icon
+              name={focused ? 'qr-code' : 'qr-code-outline'}
+              size={size}
+              color={color}
+            />
+          ),
+        }}
+      />
     </Tab.Navigator>
   );
 }
@@ -143,13 +162,13 @@ export default function App() {
 
   useEffect(() => {
     const initializeApp = async () => {
-      // Initialize biometric authentication
-      await initBiometrics();
-
-      // Validate existing token
-      await validateToken();
-
-      setAppReady(true);
+      try {
+        await initBiometrics();
+        await validateToken();
+        setAppReady(true);
+      } finally {
+        SplashScreen.hide();
+      }
     };
 
     initializeApp();
@@ -164,8 +183,11 @@ export default function App() {
   }
 
   return (
-    <NavigationContainer linking={linking}>
-      {isAuthenticated ? <AppTabs /> : <AuthStack />}
-    </NavigationContainer>
+    <QueryClientProvider client={queryClient}>
+      <OfflineIndicator />
+      <NavigationContainer linking={linking}>
+        {isAuthenticated ? <AppTabs /> : <AuthStack />}
+      </NavigationContainer>
+    </QueryClientProvider>
   );
 }

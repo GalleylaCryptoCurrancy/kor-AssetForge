@@ -18,7 +18,7 @@
 // State migration: a `migrate` entry-point is provided as a hook for
 // post-upgrade data-layout changes; implementors override it in the new WASM.
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, BytesN, Env, Symbol};
+use soroban_sdk::{contract, contractimpl, contracttype, Address, BytesN, Env, Symbol, Vec};
 
 use crate::events::{UpgradeCancelledEvent, UpgradeExecutedEvent, UpgradeProposedEvent, EVENT_VERSION};
 
@@ -74,6 +74,10 @@ pub enum UpgradeDataKey {
     UpgradeRecord(u32),
     /// How many completed upgrades have been recorded (instance)
     UpgradeCount,
+    UpgradeSigners,
+    UpgradeSignerThreshold,
+    UpgradeApprovalCount,
+    UpgradeSigner(Address),
 }
 
 // ---------------------------------------------------------------------------
@@ -131,6 +135,20 @@ impl Upgradability {
         {
             panic!("an upgrade is already pending; cancel it first");
         }
+
+        let signers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&UpgradeDataKey::UpgradeSigners)
+            .unwrap_or(Vec::new(&env));
+        for signer in signers.iter() {
+            env.storage()
+                .instance()
+                .remove(&UpgradeDataKey::UpgradeSigner(signer));
+        }
+        env.storage()
+            .instance()
+            .set(&UpgradeDataKey::UpgradeApprovalCount, &0u32);
 
         let timelock: u64 = env
             .storage()
@@ -236,6 +254,19 @@ impl Upgradability {
         env.storage()
             .instance()
             .remove(&UpgradeDataKey::PendingUpgrade);
+        let signers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&UpgradeDataKey::UpgradeSigners)
+            .unwrap_or(Vec::new(&env));
+        for signer in signers.iter() {
+            env.storage()
+                .instance()
+                .remove(&UpgradeDataKey::UpgradeSigner(signer));
+        }
+        env.storage()
+            .instance()
+            .set(&UpgradeDataKey::UpgradeApprovalCount, &0u32);
 
         let now = env.ledger().timestamp();
         env.events().publish(
@@ -293,6 +324,62 @@ impl Upgradability {
                     .remove(&UpgradeDataKey::GovernanceContract);
             }
         }
+    }
+
+    /// Configure the threshold of distinct signers required for upgrades.
+    /// A threshold of zero disables multi-signature gating.
+    pub fn set_upgrade_multisig(env: Env, admin: Address, signers: Vec<Address>, threshold: u32) {
+        Self::require_admin(&env, &admin);
+        if threshold as usize > signers.len() as usize {
+            panic!("threshold exceeds signer count");
+        }
+        if threshold > 0 && signers.is_empty() {
+            panic!("signers required");
+        }
+        env.storage()
+            .instance()
+            .set(&UpgradeDataKey::UpgradeSigners, &signers);
+        env.storage()
+            .instance()
+            .set(&UpgradeDataKey::UpgradeSignerThreshold, &threshold);
+    }
+
+    pub fn sign_upgrade(env: Env, signer: Address) {
+        signer.require_auth();
+        let signers: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&UpgradeDataKey::UpgradeSigners)
+            .unwrap_or(Vec::new(&env));
+        if !signers.contains(signer.clone()) {
+            panic!("signer is not authorized");
+        }
+        if env
+            .storage()
+            .instance()
+            .has(&UpgradeDataKey::PendingUpgrade)
+            == false
+        {
+            panic!("no pending upgrade");
+        }
+        if env
+            .storage()
+            .instance()
+            .has(&UpgradeDataKey::UpgradeSigner(signer.clone()))
+        {
+            panic!("upgrade already signed");
+        }
+        env.storage()
+            .instance()
+            .set(&UpgradeDataKey::UpgradeSigner(signer), &true);
+        let count: u32 = env
+            .storage()
+            .instance()
+            .get(&UpgradeDataKey::UpgradeApprovalCount)
+            .unwrap_or(0);
+        env.storage()
+            .instance()
+            .set(&UpgradeDataKey::UpgradeApprovalCount, &(count + 1));
     }
 
     // -----------------------------------------------------------------------
@@ -360,6 +447,22 @@ impl Upgradability {
             && !proposal.governance_approved
         {
             panic!("governance approval required before executing upgrade");
+        }
+
+        let threshold: u32 = env
+            .storage()
+            .instance()
+            .get(&UpgradeDataKey::UpgradeSignerThreshold)
+            .unwrap_or(0);
+        if threshold > 0 {
+            let approvals: u32 = env
+                .storage()
+                .instance()
+                .get(&UpgradeDataKey::UpgradeApprovalCount)
+                .unwrap_or(0);
+            if approvals < threshold {
+                panic!("upgrade signer threshold not reached");
+            }
         }
 
         let version: u32 = env

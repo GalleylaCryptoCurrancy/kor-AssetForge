@@ -11,6 +11,7 @@ module.exports = {
   // Kept from the previous inline `jest` config in package.json.
   testEnvironment: 'node',
   setupFiles: ['<rootDir>/jest.setup.js'],
+  moduleFileExtensions: ['ts', 'tsx', 'js', 'jsx', 'json', 'node'],
   // Cold RN/Babel transforms can exceed Jest's 5s default on slow CI.
   testTimeout: 15000,
   testMatch: ['**/__tests__/**/*.test.{ts,tsx}'],
@@ -20,15 +21,12 @@ module.exports = {
   transformIgnorePatterns: [
     'node_modules/(?!(react-native|@react-native[^/]*|@react-navigation|react-native-.*|@stellar[^/]*|@testing-library)/)',
   ],
-  // Coverage is collected from the logic layers that unit tests can reach
-  // without a navigation/native harness. Screens and navigation wiring are
+  // Coverage is collected from all of src/ (main's scope); screens and
+  // navigation wiring still need a navigation/native harness and are
   // covered by manual/E2E testing for now (see docs/MOBILE_TESTING.md).
   collectCoverageFrom: [
-    'src/components/**/*.{ts,tsx}',
-    'src/hooks/**/*.{ts,tsx}',
-    'src/services/**/*.ts',
-    'src/store/**/*.ts',
-    'src/utils/**/*.ts',
+    'src/**/*.{ts,tsx}',
+    '!src/**/*.d.ts',
     '!src/**/__tests__/**',
   ],
   coverageDirectory: 'coverage',

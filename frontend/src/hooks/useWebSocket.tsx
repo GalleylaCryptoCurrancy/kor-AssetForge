@@ -117,6 +117,7 @@ interface WSStatusBadgeProps {
 const STATUS_CONFIG: Record<WSStatus, { label: string; color: string }> = {
   connected: { label: "Live", color: "bg-emerald-500" },
   connecting: { label: "Connecting…", color: "bg-amber-400" },
+  reconnecting: { label: "Reconnecting…", color: "bg-amber-500" },
   disconnected: { label: "Offline", color: "bg-gray-400" },
   error: { label: "Error", color: "bg-red-500" },
 };

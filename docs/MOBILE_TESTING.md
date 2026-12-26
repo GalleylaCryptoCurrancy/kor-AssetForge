@@ -58,7 +58,8 @@ To run the same suite in CI, add a `mobile-test` job to
   biometrics, push notifications, vector icons). Test files should rely on
   these instead of repeating `jest.mock` boilerplate; a file may still
   override a mock when it needs a more specific double.
-- Tests live next to the code they cover, in `__tests__/` folders:
+- Tests live next to the code they cover, in `__tests__/` folders
+  (plus a smoke test in `src/__tests__/`):
   - `src/components/__tests__/` — component tests (RNTL `render`,
     `fireEvent`, accessibility queries).
   - `src/hooks/__tests__/` — hook tests (RNTL `renderHook`).
@@ -80,7 +81,7 @@ To run the same suite in CI, add a `mobile-test` job to
 
 ## Coverage scope
 
-Coverage is collected from `components`, `hooks`, `services`, `store`
-and `utils`. Screens and navigation wiring need a navigation/native
+Coverage is collected from all of `src/`. Screens and navigation wiring
+need a navigation/native
 harness and are exercised manually and in E2E for now; adding screen
 tests with a mocked navigation container is the natural next step.

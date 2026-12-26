@@ -37,6 +37,20 @@ func (r *responseRecorder) WriteHeader(status int) {
 //     entry to be invalidated together with other related entries via
 //     InvalidateOnWriteTags, even when they don't share a key prefix.
 func HTTPCache(cm *utils.CacheManager, ttl time.Duration, keyPrefix string, skip func(*gin.Context) bool, tags ...string) gin.HandlerFunc {
+	return httpCache(cm, ttl, func(*gin.Context) string { return keyPrefix }, skip, tags...)
+}
+
+// UserHTTPCache caches GET responses per authenticated user under
+// utils.UserCacheKeyPrefix, so one user's response is never served to another.
+// Requests without a user_id are not cached. Entries are cleared by
+// utils.RegisterUserCacheInvalidation when the user row changes.
+func UserHTTPCache(cm *utils.CacheManager, ttl time.Duration) gin.HandlerFunc {
+	return httpCache(cm, ttl,
+		func(c *gin.Context) string { return utils.UserCacheKeyPrefix(c.GetUint("user_id")) },
+		func(c *gin.Context) bool { return c.GetUint("user_id") == 0 })
+}
+
+func httpCache(cm *utils.CacheManager, ttl time.Duration, keyPrefix func(*gin.Context) string, skip func(*gin.Context) bool, tags ...string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// Only cache idempotent GET requests.
 		if c.Request.Method != http.MethodGet {
@@ -48,7 +62,7 @@ func HTTPCache(cm *utils.CacheManager, ttl time.Duration, keyPrefix string, skip
 			return
 		}
 
-		cacheKey := buildCacheKey(keyPrefix, c.Request.URL.RequestURI())
+		cacheKey := buildCacheKey(keyPrefix(c), c.Request.URL.RequestURI())
 
 		// Cache-read (cache-aside: serve from cache on hit).
 		if cached, err := cm.Get(c.Request.Context(), cacheKey); err == nil {

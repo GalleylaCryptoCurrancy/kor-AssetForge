@@ -1,0 +1,43 @@
+name: Deploy production
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: Container tag to deploy
+        required: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-kubectl@v4
+      - uses: azure/setup-helm@v4
+      - name: Write kubeconfig
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/kube"
+          printf '%s' "$KUBE_CONFIG" > "$RUNNER_TEMP/kube/config"
+          chmod 600 "$RUNNER_TEMP/kube/config"
+      - name: Deploy production backend
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: |
+          helm upgrade --install assetforge helm/kor-assetforge \
+            --namespace assetforge --create-namespace \
+            --values helm/kor-assetforge/values-production.yaml \
+            --set image.tag="$IMAGE_TAG" \
+            --kubeconfig "$RUNNER_TEMP/kube/config" \
+            --wait --timeout 10m
+      - name: Run production smoke tests
+        env:
+          API_URL: ${{ vars.PRODUCTION_API_URL }}
+          FRONTEND_URL: ${{ vars.PRODUCTION_FRONTEND_URL }}
+        run: |
+          test -n "$API_URL"
+          test -n "$FRONTEND_URL"
+          curl --fail --show-error --silent "$API_URL/health"
+          curl --fail --show-error --silent "$FRONTEND_URL"

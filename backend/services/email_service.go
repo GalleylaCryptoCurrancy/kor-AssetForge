@@ -5,15 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"net/smtp"
 	"strings"
 	"sync"
 	"time"
 
+	"go.uber.org/zap"
+
 	"github.com/parkerwinner/kor-AssetForge/config"
+	"github.com/parkerwinner/kor-AssetForge/logger"
 )
+
+var emailLogger = logger.MustNewLogger("email-service")
 
 type EmailProvider = config.EmailProvider
 
@@ -59,6 +63,7 @@ type emailService struct {
 	healthChecker EmailHealthChecker
 	queue         chan *EmailMessage
 	customSenders map[config.EmailProvider]func(msg *EmailMessage) error
+	enqueue       func(msg *EmailMessage) error
 	mu            sync.RWMutex
 }
 
@@ -111,7 +116,27 @@ func (s *emailService) SetSender(provider config.EmailProvider, fn func(msg *Ema
 	s.customSenders[provider] = fn
 }
 
+// UseDeliveryQueue routes every outgoing email through enqueue (the Redis
+// job queue) instead of the in-process channel, so pending mail survives
+// restarts and failed deliveries are retried. If enqueue fails, the message
+// falls back to the in-process channel.
+func (s *emailService) UseDeliveryQueue(enqueue func(*EmailMessage) error) {
+	s.mu.Lock()
+	s.enqueue = enqueue
+	s.mu.Unlock()
+}
+
 func (s *emailService) queueEmail(msg *EmailMessage) error {
+	s.mu.RLock()
+	enqueue := s.enqueue
+	s.mu.RUnlock()
+	if enqueue != nil {
+		err := enqueue(msg)
+		if err == nil {
+			return nil
+		}
+		emailLogger.Warn("email job queue unavailable; falling back to in-process queue", zap.Error(err))
+	}
 	select {
 	case s.queue <- msg:
 		return nil
@@ -123,7 +148,10 @@ func (s *emailService) queueEmail(msg *EmailMessage) error {
 func (s *emailService) worker() {
 	for msg := range s.queue {
 		if err := s.SendWithFailover(msg); err != nil {
-			log.Printf("email_service: failed to send email to %s across all providers: %v", msg.To, err)
+			emailLogger.Error("failed to send email across all providers",
+				zap.String("to", logger.MaskEmail(msg.To)),
+				zap.Error(err),
+			)
 		}
 	}
 }
@@ -171,7 +199,10 @@ func (s *emailService) SendWithFailover(msg *EmailMessage) error {
 					s.healthChecker.RecordSuccess(provider, latency)
 				}
 				if provider != cfg.PrimaryProvider {
-					log.Printf("email_service: email to %s successfully delivered via fallback provider %s", msg.To, provider)
+					emailLogger.Info("email delivered via fallback provider",
+						zap.String("to", logger.MaskEmail(msg.To)),
+						zap.String("provider", string(provider)),
+					)
 				}
 				return nil
 			}
@@ -179,7 +210,13 @@ func (s *emailService) SendWithFailover(msg *EmailMessage) error {
 			if s.healthChecker != nil {
 				s.healthChecker.RecordFailure(provider, providerErr)
 			}
-			log.Printf("email_service: provider %s attempt %d/%d failed for %s: %v", provider, attempt, maxRetries, msg.To, providerErr)
+			emailLogger.Warn("email delivery attempt failed",
+				zap.String("provider", string(provider)),
+				zap.Int("attempt", attempt),
+				zap.Int("max_retries", maxRetries),
+				zap.String("to", logger.MaskEmail(msg.To)),
+				zap.Error(providerErr),
+			)
 
 			if attempt < maxRetries && backoff > 0 {
 				time.Sleep(backoff)
@@ -192,7 +229,10 @@ func (s *emailService) SendWithFailover(msg *EmailMessage) error {
 
 		lastErr = providerErr
 		if i+1 < len(candidates) {
-			log.Printf("email_service: provider %s failed all attempts; initiating failover to %s", provider, candidates[i+1])
+			emailLogger.Warn("email provider failed all attempts; failing over",
+				zap.String("failed_provider", string(provider)),
+				zap.String("next_provider", string(candidates[i+1])),
+			)
 		}
 	}
 
@@ -226,7 +266,10 @@ func (s *emailService) sendWithSMTP(msg *EmailMessage) error {
 	s.mu.RUnlock()
 
 	if cfg.SMTPHost == "" || cfg.SMTPPort == "" {
-		log.Printf("email_service: SMTP_HOST/SMTP_PORT not configured; writing email to log:\nTo: %s\nSubject: %s\nBody: %s", msg.To, msg.Subject, msg.PlainText)
+		emailLogger.Info("SMTP not configured; skipping outbound email dispatch",
+			zap.String("to", logger.MaskEmail(msg.To)),
+			zap.Bool("smtp_configured", false),
+		)
 		return nil
 	}
 

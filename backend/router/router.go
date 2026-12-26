@@ -11,6 +11,7 @@ import (
 	"github.com/parkerwinner/kor-AssetForge/config"
 	"github.com/parkerwinner/kor-AssetForge/database"
 	_ "github.com/parkerwinner/kor-AssetForge/docs"
+	"github.com/parkerwinner/kor-AssetForge/graphql"
 	"github.com/parkerwinner/kor-AssetForge/handlers"
 	"github.com/parkerwinner/kor-AssetForge/handlers/auth"
 	handlersv2 "github.com/parkerwinner/kor-AssetForge/handlers/v2"
@@ -109,6 +110,7 @@ func SetupRouter(db *gorm.DB) *gin.Engine {
 		handlers.RequestLogger(),
 		middleware.PrometheusMetrics(),
 		handlers.GlobalErrorHandler(),
+		middleware.GzipCompression(config.LoadCompressionConfig()),
 		middleware.RequestSizeLimiter(2<<20),
 		middleware.SecurityHeaders(config.LoadSecurityHeadersConfig()),
 		middleware.CORS(config.LoadCORSConfig()),
@@ -130,6 +132,16 @@ func SetupRouter(db *gorm.DB) *gin.Engine {
 
 	// Swagger documentation
 	router.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
+
+	// GraphQL API (coexists with REST). Playground is intentionally available
+	// only outside production.
+	graphHandler := graphql.NewHandler(db)
+	if os.Getenv("GIN_MODE") == "release" {
+		router.POST("/graphql", graphHandler.Execute)
+	} else {
+		router.GET("/graphql", graphHandler.Playground)
+		router.POST("/graphql", graphHandler.Execute)
+	}
 
 	// Cache metrics
 	router.GET("/metrics/cache", middleware.CacheMetricsHandler(cacheManager))
@@ -241,7 +253,6 @@ func SetupRouter(db *gorm.DB) *gin.Engine {
 			assetHandler.GetAssetOraclePrice)
 
 		// Batch transaction routes (#106, #367, #370)
-		batchHandler := handlers.NewBatchHandler(db, nil)
 		v1.POST("/batch/execute",
 			middleware.BatchValidator(),
 			middleware.InvalidateOnWrite(cacheManager, "kor:asset:*"),
@@ -267,9 +278,11 @@ func SetupRouter(db *gorm.DB) *gin.Engine {
 			middleware.InvalidateOnWriteTags(cacheManager, "asset"),
 			assetHandler.TransferAsset)
 		v1.GET("/transactions", assetHandler.ListTransactions)
+		v1.GET("/marketplace/listings", assetHandler.ListMarketplaceListings)
 
 		// Search routes
 		searchBackend, _ := services.NewESSearchBackend(os.Getenv("ELASTICSEARCH_URL"), db)
+		assetHandler.SetSearchIndex(searchBackend)
 		searchHandler := handlers.NewSearchHandler(searchBackend)
 		v1.GET("/search/assets", searchHandler.Search)
 		v1.GET("/search/suggestions", searchHandler.Suggest)
