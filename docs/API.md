@@ -28,8 +28,8 @@ List endpoints accept the following query parameters:
 | Parameter   | Type | Default | Maximum | Description                         |
 | ----------- | ---- | ------- | ------- | ----------------------------------- |
 | `page`      | int  | `1`     | —       | 1-based page number.                |
-| `limit`     | int  | per endpoint | **100** | Number of records per page.   |
-| `page_size` | int  | per endpoint | **100** | Alias for `limit` (v2 endpoints). |
+| `limit`     | int  | **20** | **100** | Number of records per page.   |
+| `page_size` | int  | **20** | **100** | Alias for `limit`. |
 
 ### Maximum page size
 
@@ -80,21 +80,28 @@ Handlers that use the shared pagination helper (`utils.Paginate`) return:
 
 ```json
 {
-  "limit": 10,
+  "limit": 20,
   "page": 1,
   "total": 128,
-  "total_pages": 13,
+  "total_count": 128,
+  "total_pages": 7,
   "has_next": true,
   "has_prev": false,
   "links": {
-    "self": "/api/v1/assets?page=1&limit=10",
-    "first": "/api/v1/assets?page=1&limit=10",
-    "next": "/api/v1/assets?page=2&limit=10",
-    "last": "/api/v1/assets?page=13&limit=10"
+    "self": "/api/v1/assets?page=1&limit=20",
+    "first": "/api/v1/assets?page=1&limit=20",
+    "next": "/api/v1/assets?page=2&limit=20",
+    "last": "/api/v1/assets?page=7&limit=20"
   },
   "data": []
 }
 ```
+
+For example, `GET /api/v1/assets?page=2&limit=20` returns the second page.
+The response also includes a standards-compliant `Link` header containing
+`rel="next"` and `rel="prev"` URLs when those pages exist. Filter parameters
+are preserved in generated links. Marketplace listings are available at
+`GET /api/v1/marketplace/listings` and use the same envelope.
 
 A standard `Link` response header is also emitted with `self`, `first`, `last`
 (and `prev`/`next` where applicable) relations.

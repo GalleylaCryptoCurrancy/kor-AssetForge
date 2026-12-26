@@ -377,7 +377,7 @@ func (h *AssetHandler) ListAssets(c *gin.Context) {
 // @Accept json
 // @Produce json
 // @Param page query int false "Page number" default(1)
-// @Param limit query int false "Page size" default(10)
+// @Param limit query int false "Page size" default(20) maximum(100)
 // @Param asset_id query int false "Filter by asset ID"
 // @Success 200 {object} utils.Pagination
 // @Failure 400 {object} apperrors.ErrorResponse
@@ -393,6 +393,9 @@ func (h *AssetHandler) ListTransactions(c *gin.Context) {
 	page := queryParams.Page
 	if page == 0 {
 		page = 1
+	}
+	if queryParams.Limit == 0 {
+		queryParams.Limit = queryParams.PageSize
 	}
 	limit := clampPageLimit(queryParams.Limit)
 
@@ -412,6 +415,46 @@ func (h *AssetHandler) ListTransactions(c *gin.Context) {
 		return
 	}
 
+	c.JSON(http.StatusOK, paginationRes)
+}
+
+// ListMarketplaceListings returns marketplace listings with pagination.
+// @Summary List marketplace listings
+// @Description Get a paginated list of marketplace listings
+// @Tags marketplace
+// @Produce json
+// @Param page query int false "Page number" default(1)
+// @Param limit query int false "Page size" default(20) maximum(100)
+// @Param active query bool false "Only return active listings" default(true)
+// @Success 200 {object} utils.Pagination
+// @Router /marketplace/listings [get]
+func (h *AssetHandler) ListMarketplaceListings(c *gin.Context) {
+	var queryParams validator.PaginationQuery
+	if err := c.ShouldBindQuery(&queryParams); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if queryParams.Limit == 0 {
+		queryParams.Limit = queryParams.PageSize
+	}
+	page := queryParams.Page
+	if page == 0 {
+		page = 1
+	}
+	limit := clampPageLimit(queryParams.Limit)
+
+	query := h.db.Model(&models.Listing{}).Preload("Asset").Order("created_at DESC", "id DESC")
+	if c.DefaultQuery("active", "true") == "true" {
+		query = query.Where("active = ?", true)
+	}
+
+	var listings []models.Listing
+	var total int64
+	paginationRes, err := utils.Paginate(query, c, page, limit, &total, &listings)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to fetch marketplace listings"})
+		return
+	}
 	c.JSON(http.StatusOK, paginationRes)
 }
 

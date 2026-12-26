@@ -31,8 +31,9 @@ type TransferAssetRequest struct {
 
 // PaginationQuery validates optional pagination parameters.
 type PaginationQuery struct {
-	Page  int `form:"page" binding:"omitempty,min=1"`
-	Limit int `form:"limit" binding:"omitempty,min=1,max=100"`
+	Page     int `form:"page" binding:"omitempty,min=1"`
+	Limit    int `form:"limit" binding:"omitempty,min=1,max=100"`
+	PageSize int `form:"page_size" binding:"omitempty,min=1,max=100"`
 }
 
 // AssetListQuery validates GET /assets pagination, filtering and sorting
@@ -53,7 +54,8 @@ type TransactionQuery struct {
 	AssetID uint   `form:"asset_id" binding:"omitempty,gt=0"`
 	Memo    string `form:"memo" binding:"omitempty,max=500"`
 	Page    int    `form:"page" binding:"omitempty,min=1"`
-	Limit   int    `form:"limit" binding:"omitempty,min=1,max=100"`
+	Limit    int    `form:"limit" binding:"omitempty,min=1,max=100"`
+	PageSize int    `form:"page_size" binding:"omitempty,min=1,max=100"`
 }
 
 // AssetIDUri validates asset ID path parameters.

@@ -278,6 +278,7 @@ func SetupRouter(db *gorm.DB) *gin.Engine {
 			middleware.InvalidateOnWriteTags(cacheManager, "asset"),
 			assetHandler.TransferAsset)
 		v1.GET("/transactions", assetHandler.ListTransactions)
+		v1.GET("/marketplace/listings", assetHandler.ListMarketplaceListings)
 
 		// Search routes
 		searchBackend, _ := services.NewESSearchBackend(os.Getenv("ELASTICSEARCH_URL"), db)
