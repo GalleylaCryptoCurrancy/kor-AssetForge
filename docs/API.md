@@ -109,6 +109,39 @@ Errors are returned as JSON with an `error` field:
 
 Some endpoints use a richer envelope; see the endpoint's Swagger definition.
 
+## Search
+
+`GET /api/v1/search/assets` runs a full-text search over assets. It uses
+Elasticsearch when `ELASTICSEARCH_URL` is reachable and falls back to
+PostgreSQL otherwise, with the same parameters and response shape.
+
+| Parameter | Description |
+|---|---|
+| `q` | Search text, matched against name, symbol, description and type. Results are relevance-ranked when set. |
+| `asset_type` | Asset type, repeatable (`asset_type=real_estate&asset_type=energy`). |
+| `owner` | Exact owner Stellar address. |
+| `min_price`, `max_price` | Price per unit in stroops, matched against active listings. |
+| `location`, `category`, `tag` | Repeatable exact filters. |
+| `verified` | `true` or `false`. |
+| `created_from`, `created_to` | `YYYY-MM-DD`, inclusive. |
+| `metadata.<field>` | Exact custom metadata match, up to 10. |
+| `sort_by` | `name`, `created_at`, `total_supply` or `fractions`. Defaults to relevance when `q` is set. |
+| `order` | `asc` or `desc`. |
+| `page`, `limit` | Pagination, see above. |
+
+```
+GET /api/v1/search/assets?q=solar&asset_type=energy&owner=GABC...&min_price=100&page=1&limit=20
+```
+
+Response: `{ "total", "page", "limit", "assets": [...], "facets": {...}, "took_ms" }`.
+Invalid filters (negative prices, `min_price > max_price`, unknown `sort_by`)
+return `400`.
+
+Assets are indexed when they are created, when their metadata changes or is
+reverted, and when metadata is made immutable. Indexing runs in the background
+and never fails the write. Related endpoints: `/search/suggestions`,
+`/search/autocomplete`, `/search/facets`.
+
 ## Rate limiting
 
 Most endpoints are rate limited. When a limit is exceeded the API responds with

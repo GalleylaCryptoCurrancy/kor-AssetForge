@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -9,34 +9,54 @@ import {
   ActivityIndicator,
   Alert,
 } from 'react-native';
-import api from '../../services/api';
+import { writeOrQueue } from '../../hooks/useAssets';
+import { useHaptics } from '../../hooks/useHaptics';
 
 export default function TradeScreen({ route }) {
-  const { assetId } = route.params || {};
+  const { assetId, recipient: scannedRecipient } = route.params || {};
   const [amount, setAmount] = useState('');
   const [price, setPrice] = useState('');
+  const [recipient, setRecipient] = useState(scannedRecipient || '');
   const [type, setType] = useState('buy');
   const [loading, setLoading] = useState(false);
+  const haptics = useHaptics();
+
+  useEffect(() => {
+    if (scannedRecipient) setRecipient(scannedRecipient);
+  }, [scannedRecipient]);
 
   const handleTrade = async () => {
     if (!amount || !price || !assetId) {
+      haptics.trigger('notificationError');
       Alert.alert('Error', 'Please fill in all fields');
       return;
     }
 
     setLoading(true);
     try {
-      await api.post('/trades', {
-        asset_id: assetId,
-        amount: parseFloat(amount),
-        price_per_unit: parseFloat(price),
-        type: type,
+      const { queued } = await writeOrQueue({
+        method: 'post',
+        url: '/trades',
+        data: {
+          asset_id: assetId,
+          amount: parseFloat(amount),
+          price_per_unit: parseFloat(price),
+          type: type,
+          recipient: recipient || undefined,
+        },
       });
 
-      Alert.alert('Success', `${type.charAt(0).toUpperCase() + type.slice(1)} order placed`);
+      haptics.trigger('notificationSuccess');
+      Alert.alert(
+        queued ? 'Queued' : 'Success',
+        queued
+          ? 'You are offline. The order will be submitted when you reconnect.'
+          : `${type.charAt(0).toUpperCase() + type.slice(1)} order placed`,
+      );
       setAmount('');
       setPrice('');
     } catch (error) {
+      haptics.trigger('notificationError');
       Alert.alert('Error', error.response?.data?.message || 'Trade failed');
     } finally {
       setLoading(false);
@@ -78,6 +98,15 @@ export default function TradeScreen({ route }) {
       </View>
 
       <View style={styles.section}>
+        <Text style={styles.label}>Recipient Wallet (optional)</Text>
+        <TextInput
+          style={styles.input}
+          placeholder="Wallet address"
+          value={recipient}
+          onChangeText={setRecipient}
+          autoCapitalize="none"
+          editable={!loading}
+        />
         <Text style={styles.label}>Amount</Text>
         <TextInput
           style={styles.input}

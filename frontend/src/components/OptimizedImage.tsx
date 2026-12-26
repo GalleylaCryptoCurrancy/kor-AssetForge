@@ -8,6 +8,9 @@ interface OptimizedImageProps extends Omit<ImageProps, "onError"> {
   onError?: () => void;
 }
 
+const DEFAULT_BLUR_DATA_URL =
+  "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NDAiIGhlaWdodD0iMzYwIiB2aWV3Qm94PSIwIDAgNjQwIDM2MCI+PHJlY3QgZmlsbD0iIzE3MjAxMSIgd2lkdGg9IjY0MCIgaGVpZ2h0PSIzNjAiLz48L3N2Zz4=";
+
 /**
  * OptimizedImage - Wrapper around Next.js Image component with error handling
  * 
@@ -29,6 +32,8 @@ export function OptimizedImage({
   src,
   fallbackSrc = "/placeholder.png",
   onError,
+  placeholder = "blur",
+  blurDataURL = DEFAULT_BLUR_DATA_URL,
   ...props
 }: OptimizedImageProps) {
   const [imgSrc, setImgSrc] = useState<string | typeof src>(src);
@@ -46,6 +51,8 @@ export function OptimizedImage({
     <Image
       {...props}
       src={imgSrc}
+      placeholder={placeholder}
+      blurDataURL={placeholder === "blur" ? blurDataURL : undefined}
       onError={handleError}
     />
   );

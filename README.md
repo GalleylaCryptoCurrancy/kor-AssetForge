@@ -63,12 +63,19 @@ go mod download
 go run main.go
 ```
 
-### Deploy to Stellar Testnet
+### Deploy Smart Contracts
 
 ```bash
-chmod +x scripts/deploy_contracts.sh
-./scripts/deploy_contracts.sh
+chmod +x scripts/deploy_contracts.sh scripts/config/networks.sh
+
+# Preview deployment without executing
+STELLAR_NETWORK=testnet ./scripts/deploy_contracts.sh --dry-run
+
+# Deploy to testnet (or futurenet / mainnet)
+STELLAR_NETWORK=testnet ./scripts/deploy_contracts.sh
 ```
+
+Deployed contract IDs are saved per network in `contracts/deployed/<network>.contracts.json`. See [docs/CONTRACT_DEPLOYMENT.md](docs/CONTRACT_DEPLOYMENT.md) for full network, dry-run, and mainnet safety details.
 
 ## Project Structure
 
@@ -108,6 +115,20 @@ SERVER_PORT=8080
 The backend validates these required settings before connecting to services.
 See [Deployment](docs/DEPLOYMENT.md) for contract configuration and
 [Security](docs/SECURITY.md) for secret requirements.
+
+## Monitoring & Alerting
+
+- Prometheus metrics are exposed by the backend at `GET /metrics`.
+- Alert rules: `monitoring/prometheus/alerts.yml` (canonical) and `monitoring/prometheus-rules.yml` (compatibility copy).
+- Alert routing: `monitoring/alertmanager/config.yml` (Slack + PagerDuty).
+- Runbooks and setup details: `docs/MONITORING.md`, `docs/RUNBOOKS.md`.
+- Provisioning reference: `terraform/monitoring.tf`.
+
+## Frontend UX
+
+- **Dark mode:** theme toggle in the header, persisted in `localStorage` (`kor-assetforge-theme`) with system preference fallback.
+- **PWA:** installable app with offline fallback and update prompt. See `docs/PWA.md`.
+- **Internationalization:** English, Spanish, French, and Chinese with browser-language detection and a header language switcher. See `docs/INTERNATIONALIZATION.md`.
 
 ## Testing
 

@@ -23,5 +23,6 @@ const (
 	GlobalRateLimitWindowMinutes = 1
 	AssetCacheTTLMinutes = 5
 	OracleCacheTTLMinutes = 1
+	UserProfileCacheTTLMinutes = 60
 )
 

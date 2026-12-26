@@ -1,4 +1,3 @@
-
 package config
 
 import (
@@ -413,7 +412,7 @@ func CacheLockWaitTimeout() time.Duration {
 //
 // Existing public function signature is preserved.
 func InitDB() (*gorm.DB, error) {
-	dsn := os.Getenv("DATABASE_URL")
+	dsn := LoadDatabaseURL()
 
 	if dsn == "" {
 		dsn = defaultDatabaseURL
@@ -580,6 +579,7 @@ func pingWithRetry(
 func autoMigrateModels(db *gorm.DB) error {
 	return db.AutoMigrate(
 		&models.Asset{},
+		&models.AssetEvent{},
 		&models.Listing{},
 		&models.Transaction{},
 		&models.User{},
@@ -715,5 +715,47 @@ func WarmCacheEntries(db *gorm.DB) []utils.WarmEntry {
 				}, nil
 			},
 		},
+	}
+}
+
+// ============================================================
+// Compression Configuration (#535)
+// ============================================================
+
+// CompressionConfig holds HTTP response compression settings.
+type CompressionConfig struct {
+	Enabled bool
+	Level   int
+	MinSize int
+}
+
+// LoadCompressionConfig reads compression settings from environment variables.
+// Defaults: enabled=true, level=5 (balanced CPU vs size), minSize=1024 bytes.
+func LoadCompressionConfig() CompressionConfig {
+	enabled := true
+	if raw := strings.TrimSpace(os.Getenv("COMPRESSION_ENABLED")); raw != "" {
+		if parsed, err := strconv.ParseBool(raw); err == nil {
+			enabled = parsed
+		}
+	}
+
+	level := 5
+	if raw := strings.TrimSpace(os.Getenv("COMPRESSION_LEVEL")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 1 && parsed <= 9 {
+			level = parsed
+		}
+	}
+
+	minSize := 1024
+	if raw := strings.TrimSpace(os.Getenv("COMPRESSION_MIN_SIZE")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 0 {
+			minSize = parsed
+		}
+	}
+
+	return CompressionConfig{
+		Enabled: enabled,
+		Level:   level,
+		MinSize: minSize,
 	}
 }

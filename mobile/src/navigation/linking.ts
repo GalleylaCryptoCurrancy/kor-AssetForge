@@ -18,6 +18,7 @@ export const DEEP_LINK_PREFIXES = [
  *   assetforge://portfolio          -> Portfolio
  *   assetforge://wallet             -> Wallet
  *   assetforge://profile            -> Profile
+ *   assetforge://qr            -> QR scanner
  *   assetforge://login              -> Login
  *   assetforge://register           -> Register
  *
@@ -30,6 +31,7 @@ export const DEEP_LINK_PATTERNS = [
   'assetforge://portfolio',
   'assetforge://wallet',
   'assetforge://profile',
+  'assetforge://qr',
   'assetforge://login',
   'assetforge://register',
 ];
@@ -59,6 +61,9 @@ export const linking: LinkingOptions<Record<string, object>> = {
       },
       Profile: {
         path: 'profile',
+      },
+      QR: {
+        path: 'qr',
       },
       Login: {
         path: 'login',

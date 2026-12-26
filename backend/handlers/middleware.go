@@ -13,6 +13,7 @@ import (
 
 	"github.com/parkerwinner/kor-AssetForge/apperrors"
 	"github.com/parkerwinner/kor-AssetForge/i18n"
+	"github.com/parkerwinner/kor-AssetForge/logger"
 	"github.com/parkerwinner/kor-AssetForge/middleware"
 )
 
@@ -46,13 +47,7 @@ func localizedErrorMessage(c *gin.Context, err error) string {
 var Logger *zap.Logger
 
 func init() {
-	var err error
-	config := zap.NewProductionConfig()
-	config.OutputPaths = []string{"stdout"}
-	Logger, err = config.Build()
-	if err != nil {
-		panic(err)
-	}
+	Logger = logger.MustNewLogger("kor-assetforge-api")
 }
 
 // RequestLogger middleware adds a request ID and logs detailed request/response info
@@ -77,7 +72,7 @@ func RequestLogger() gin.HandlerFunc {
 			zap.Int("status", c.Writer.Status()),
 			zap.String("ip", c.ClientIP()),
 			zap.Duration("duration", duration),
-			zap.String("user_agent", c.Request.UserAgent()),
+			zap.String("user_agent", logger.SanitizeString(c.Request.UserAgent())),
 		)
 	}
 }
