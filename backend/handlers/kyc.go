@@ -3,14 +3,16 @@ package handlers
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/hibiken/asynq"
 	"github.com/parkerwinner/kor-AssetForge/config"
+	"github.com/parkerwinner/kor-AssetForge/jobs/tasks"
 	"github.com/parkerwinner/kor-AssetForge/models"
 	"github.com/parkerwinner/kor-AssetForge/services"
+	"github.com/parkerwinner/kor-AssetForge/services/compliance"
 	"github.com/parkerwinner/kor-AssetForge/validator"
 	"go.uber.org/zap"
 	"gorm.io/gorm"
@@ -22,6 +24,18 @@ type KYCHandler struct {
 	provider     services.KYCProvider
 	amlProvider  services.AMLScreeningProvider
 	emailService services.EmailService
+	jobs         TaskEnqueuer
+}
+
+// TaskEnqueuer enqueues background jobs; *asynq.Client satisfies it.
+type TaskEnqueuer interface {
+	Enqueue(task *asynq.Task, opts ...asynq.Option) (*asynq.TaskInfo, error)
+}
+
+// SetJobQueue moves AML screening on KYC submission to the background job
+// queue. Without one, screening runs inline as before.
+func (h *KYCHandler) SetJobQueue(q TaskEnqueuer) {
+	h.jobs = q
 }
 
 // NewKYCHandler constructs a KYCHandler. Pass nil for provider to use the
@@ -149,17 +163,23 @@ func (h *KYCHandler) SubmitKYC(c *gin.Context) {
 	// "review" instead of letting identity verification proceed to approval
 	// on its own; a provider error also routes to manual review rather than
 	// silently skipping the screen.
-	amlScreening, amlErr := h.runAMLScreening(&record, c.ClientIP())
-	if amlErr != nil {
-		Logger.Warn("automatic AML screening failed at submission; routed to manual review", zap.Error(amlErr))
-	}
-
 	resp := gin.H{
 		"message":            "KYC verification submitted successfully",
 		"kyc_record_id":      record.ID,
 		"provider_record_id": record.ProviderRecordID,
 		"status":             record.Status,
 	}
+	if h.enqueueAMLScreening(record.ID, c.ClientIP()) {
+		resp["aml_screening_status"] = "pending"
+		c.JSON(http.StatusCreated, resp)
+		return
+	}
+
+	amlScreening, amlErr := h.runAMLScreening(&record, c.ClientIP())
+	if amlErr != nil {
+		Logger.Warn("automatic AML screening failed at submission; routed to manual review", zap.Error(amlErr))
+	}
+	resp["status"] = record.Status
 	if amlScreening != nil {
 		resp["aml_screening_status"] = amlScreening.Status
 		resp["aml_risk_level"] = amlScreening.RiskLevel
@@ -227,7 +247,7 @@ func (h *KYCHandler) GetKYCStatus(c *gin.Context) {
 
 		if h.emailService != nil {
 			if err := h.notifyKYCStatusChange(userID, result.Status, result.ReviewNotes); err != nil {
-				log.Printf("failed to queue KYC status update email: %v", err)
+				Logger.Warn("failed to queue KYC status update email", zap.Uint("user_id", userID), zap.Error(err))
 			}
 		}
 	}
@@ -395,41 +415,25 @@ func (h *KYCHandler) ResolveAMLReview(c *gin.Context) {
 // provider error or a flagged result both route the record to
 // KYCStatusReview rather than letting it proceed toward approval.
 func (h *KYCHandler) runAMLScreening(kyc *models.KYCRecord, clientIP string) (*models.AMLScreening, error) {
-	result, err := h.amlProvider.Screen(kyc.FullName, kyc.Nationality, kyc.DateOfBirth)
+	screener := &compliance.AMLScreener{DB: h.db, Provider: h.amlProvider}
+	return screener.Screen(kyc, clientIP)
+}
+
+// enqueueAMLScreening queues screening for the record and reports whether it
+// was queued; on false the caller screens inline.
+func (h *KYCHandler) enqueueAMLScreening(kycID uint, clientIP string) bool {
+	if h.jobs == nil {
+		return false
+	}
+	task, err := tasks.NewAMLScreenTask(kycID, clientIP)
+	if err == nil {
+		_, err = h.jobs.Enqueue(task)
+	}
 	if err != nil {
-		h.db.Model(kyc).Update("status", models.KYCStatusReview)
-		h.writeAuditLog(kyc.UserID, "aml_screening_error", "KYCRecord", kyc.ID,
-			map[string]interface{}{"error": err.Error()}, clientIP)
-		return nil, err
+		Logger.Warn("failed to enqueue AML screening; screening inline", zap.Error(err))
+		return false
 	}
-
-	matchesJSON, _ := json.Marshal(result.Matches)
-	now := result.ScreenedAt
-	screening := models.AMLScreening{
-		KYCRecordID: kyc.ID,
-		ScreeningID: result.ScreeningID,
-		Status:      result.Status,
-		RiskLevel:   models.AMLRiskLevel(result.RiskLevel),
-		Matches:     string(matchesJSON),
-		ScreenedAt:  &now,
-	}
-	if err := h.db.Create(&screening).Error; err != nil {
-		return nil, fmt.Errorf("failed to save AML screening: %w", err)
-	}
-
-	switch result.Status {
-	case "clear":
-		h.db.Model(kyc).Update("aml_cleared", true)
-	case "flagged":
-		// Flagged never auto-clears or auto-rejects -- it waits for a human
-		// decision via ResolveAMLReview.
-		h.db.Model(kyc).Updates(map[string]interface{}{"aml_cleared": false, "status": models.KYCStatusReview})
-	}
-
-	h.writeAuditLog(kyc.UserID, "aml_screened", "AMLScreening", screening.ID,
-		map[string]interface{}{"status": result.Status, "risk_level": result.RiskLevel}, clientIP)
-
-	return &screening, nil
+	return true
 }
 
 // VerifyAccreditedInvestor handles POST /api/v1/kyc/accredited
@@ -571,7 +575,7 @@ func (h *KYCHandler) HandleKYCWebhook(c *gin.Context) {
 
 	if h.emailService != nil {
 		if err := h.notifyKYCStatusChange(record.UserID, payload.Status, payload.ReviewNotes); err != nil {
-			log.Printf("failed to queue KYC webhook status email: %v", err)
+			Logger.Warn("failed to queue KYC webhook status email", zap.Uint("user_id", record.UserID), zap.Error(err))
 		}
 	}
 

@@ -3,12 +3,14 @@ package stellar
 import (
 	"net/http"
 	"testing"
+
+	"github.com/stellar/go/clients/horizonclient"
 )
 
 func TestNewHorizonClientDefaultsAndRetryTransport(t *testing.T) {
-	client := NewHorizonClient("", DefaultRetryConfig())
-	if client.HorizonURL != DefaultHorizonURL {
-		t.Fatalf("HorizonURL = %q, want testnet default %q", client.HorizonURL, DefaultHorizonURL)
+	client := NewHorizonClient("", DefaultRetryConfig(), nil)
+	if client.HorizonURL != horizonclient.DefaultTestNetClient.HorizonURL {
+		t.Fatalf("HorizonURL = %q, want testnet default %q", client.HorizonURL, horizonclient.DefaultTestNetClient.HorizonURL)
 	}
 	httpClient, ok := client.HTTP.(*http.Client)
 	if !ok {
@@ -17,11 +19,8 @@ func TestNewHorizonClientDefaultsAndRetryTransport(t *testing.T) {
 	if _, ok := httpClient.Transport.(*RetryTransport); !ok {
 		t.Fatalf("Transport = %T, want *RetryTransport", httpClient.Transport)
 	}
-	if httpClient.Timeout != horizonHTTPTimeout {
-		t.Fatalf("Timeout = %s, want %s", httpClient.Timeout, horizonHTTPTimeout)
-	}
 
-	custom := NewHorizonClient("https://horizon.example.org/", RetryConfigFromEnv())
+	custom := NewHorizonClient("https://horizon.example.org/", DefaultRetryConfig(), nil)
 	if custom.HorizonURL != "https://horizon.example.org/" {
 		t.Fatalf("custom HorizonURL = %q, want preserved", custom.HorizonURL)
 	}

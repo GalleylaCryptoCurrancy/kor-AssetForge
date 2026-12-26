@@ -204,6 +204,21 @@ func (sh *SearchHandler) SearchAnalytics(c *gin.Context) {
 	})
 }
 
+// RecordSearchClick records a result click for in-memory search analytics.
+func (sh *SearchHandler) RecordSearchClick(c *gin.Context) {
+	var input struct {
+		EventID string `json:"event_id"`
+	}
+	if err := c.ShouldBindJSON(&input); err != nil || input.EventID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "event_id is required"})
+		return
+	}
+	sh.mu.Lock()
+	sh.clicks[input.EventID]++
+	sh.mu.Unlock()
+	c.JSON(http.StatusOK, gin.H{"event_id": input.EventID, "recorded": true})
+}
+
 func (sh *SearchHandler) recordAnalytics(req services.SearchRequest, count int64, tookMs float64) services.SearchAnalyticsEvent {
 	filters := map[string]interface{}{}
 	if req.AssetType != "" || len(req.AssetTypes) > 0 {

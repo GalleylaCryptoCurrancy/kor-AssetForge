@@ -2,6 +2,29 @@
 
 This document summarizes optimization choices applied across all smart contracts in the kor-AssetForge platform.
 
+## Automated benchmark baselines
+
+The contract benchmark CI reads `contracts/gas_thresholds.json`. Pull requests
+run the gas benchmark/report job and upload the report as a workflow artifact.
+The default policy fails an operation that exceeds its configured threshold or
+is more than 10% above the recorded baseline (`max_increase_percent: 10`);
+threshold changes require an optimization review.
+
+Benchmark baselines are upper budgets, not a claim of observed production cost:
+
+| Operation | Threshold |
+| --- | ---: |
+| initialize | 100,000 |
+| mint | 120,000 |
+| transfer | 140,000 |
+| create_listing | 180,000 |
+| purchase | 220,000 |
+| cancel_listing | 120,000 |
+
+Update baselines only after reviewing a reproducible report, and track the commit
+and environment that produced it. The CI report and uploaded artifact are the
+source of truth for historical comparisons.
+
 ## Optimization Areas
 
 ### Storage Layout Optimization

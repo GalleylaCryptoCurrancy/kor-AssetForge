@@ -1,219 +1,156 @@
 package stellar
 
+// Retry and circuit-breaker logic for Horizon API calls (#475).
+//
+// RetryTransport is an http.RoundTripper installed on the Horizon client's
+// http.Client, so every horizonclient call (AccountDetail, SubmitTransaction,
+// ...) gets the same policy without changes at call sites:
+//
+//   - 5xx responses (except 501) and network errors/timeouts are retried with
+//     exponential backoff (1s, 2s, 4s by default). A Retry-After header on a
+//     retryable 5xx (e.g. 503) raises that wait, capped at MaxBackoff.
+//   - 4xx responses are returned immediately; they are permanent client errors.
+//   - A circuit breaker opens after BreakerThreshold consecutive failed
+//     attempts and rejects requests until BreakerCooldown elapses, so an
+//     unavailable Horizon does not cause a retry storm.
+
 import (
 	"context"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"net"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	"github.com/cenkalti/backoff/v5"
+	"go.uber.org/zap"
+
+	"github.com/parkerwinner/kor-AssetForge/metrics"
 )
 
-// Retry logic for Horizon API calls (#475).
-//
-// Horizon reads are plain HTTP GETs, so transient failures (5xx, 429 rate
-// limiting, and network errors such as timeouts or connection resets) can be
-// retried safely. Client errors (other 4xx) are permanent and are returned
-// immediately. Only idempotent methods (GET/HEAD) are retried: retrying a
-// transaction submission (POST) could resubmit an envelope whose first
-// attempt actually reached Horizon, so POSTs always make a single attempt.
-//
-// The implementation uses only the standard library on purpose: the policy is
-// small (bounded attempts, exponential backoff, circuit breaker) and adding a
-// backoff dependency would grow go.mod/go.sum for no behavioural gain.
-
-// ErrCircuitOpen is returned without touching the network while the Horizon
-// circuit breaker is open.
-var ErrCircuitOpen = errors.New("stellar horizon circuit breaker is open")
+// Default Horizon retry policy.
+const (
+	DefaultHorizonMaxRetries       = 3
+	DefaultHorizonInitialBackoff   = time.Second
+	DefaultHorizonMaxBackoff       = 30 * time.Second
+	DefaultHorizonRequestTimeout   = 10 * time.Second
+	DefaultHorizonBreakerThreshold = 5
+	DefaultHorizonBreakerCooldown  = 30 * time.Second
+)
 
 const (
-	defaultMaxRetries              = 3
-	defaultBaseBackoff             = time.Second
-	defaultMaxBackoff              = 30 * time.Second
-	defaultCircuitFailureThreshold = 5
-	defaultCircuitOpenDuration     = 30 * time.Second
-
-	// maxAllowedRetries caps HORIZON_MAX_RETRIES so a misconfiguration cannot
-	// turn a Horizon outage into a retry storm.
-	maxAllowedRetries = 10
+	reasonServerError  = "server_error"
+	reasonNetworkError = "network_error"
 )
 
-// Retry reasons, also used as bounded Prometheus label values.
-const (
-	RetryReasonStatus429    = "status_429"
-	RetryReasonStatus5xx    = "status_5xx"
-	RetryReasonNetworkError = "network_error"
-)
+// ErrCircuitOpen is returned when the Horizon circuit breaker rejects a request.
+var ErrCircuitOpen = errors.New("stellar: horizon circuit breaker is open")
 
-// RetryEvent describes one scheduled retry. It is passed to RetryConfig.OnRetry
-// (used for Prometheus metrics) after the failed attempt and before sleeping.
-type RetryEvent struct {
-	Attempt    int // 1-based retry number (1 = first retry)
-	Method     string
-	Host       string
-	Path       string // path only; the query string is never logged
-	StatusCode int    // 0 for network errors
-	Err        error  // nil for HTTP status failures
-	Wait       time.Duration
-	Reason     string // one of the RetryReason* constants
-}
-
-// RetryConfig controls Horizon retry and circuit-breaker behaviour.
-// The zero value is valid: backoff/breaker fields fall back to the defaults
-// below, while MaxRetries=0 disables retries (breaker still applies).
-// Use DefaultRetryConfig or RetryConfigFromEnv for the #475 policy.
+// RetryConfig controls retry and circuit-breaker behaviour for Horizon calls.
 type RetryConfig struct {
-	// MaxRetries is the number of retries after the first attempt.
-	// Default policy: 3 (waits of 1s, 2s, 4s with the default base backoff).
+	// MaxRetries is the number of retries after the first attempt. 0 disables retries.
 	MaxRetries int
-	// BaseBackoff is the wait before the first retry; it doubles each retry.
-	BaseBackoff time.Duration
-	// MaxBackoff caps any single wait, including a Retry-After header.
+	// InitialBackoff is the delay before the first retry; it doubles each retry.
+	InitialBackoff time.Duration
+	// MaxBackoff caps a single backoff delay.
 	MaxBackoff time.Duration
-	// CircuitFailureThreshold is the number of consecutive logical requests
-	// that must fail transiently before the breaker opens. Negative disables
-	// the breaker.
-	CircuitFailureThreshold int
-	// CircuitOpenDuration is how long the breaker stays open before a single
-	// half-open probe request is allowed through.
-	CircuitOpenDuration time.Duration
-
-	// OnRetry, if set, is called before each retry sleep.
-	OnRetry func(RetryEvent)
-	// OnCircuitOpen, if set, is called when the breaker transitions to open.
-	OnCircuitOpen func()
-	// Logger receives one line per retry. Nil uses the standard logger.
-	Logger *log.Logger
-
-	// sleep and now are test seams; nil uses the real clock/timer.
-	sleep func(ctx context.Context, d time.Duration) error
-	now   func() time.Time
+	// RequestTimeout bounds how long one attempt waits for response headers.
+	RequestTimeout time.Duration
+	// BreakerThreshold is the number of consecutive failed attempts that opens the breaker.
+	BreakerThreshold int
+	// BreakerCooldown is how long the breaker stays open before allowing a probe.
+	BreakerCooldown time.Duration
 }
 
-// DefaultRetryConfig returns the #475 policy: 3 retries with 1s/2s/4s
-// exponential backoff and a circuit breaker opening after 5 consecutive
-// transient failures for 30s.
+// DefaultRetryConfig returns the documented default policy.
 func DefaultRetryConfig() RetryConfig {
 	return RetryConfig{
-		MaxRetries:              defaultMaxRetries,
-		BaseBackoff:             defaultBaseBackoff,
-		MaxBackoff:              defaultMaxBackoff,
-		CircuitFailureThreshold: defaultCircuitFailureThreshold,
-		CircuitOpenDuration:     defaultCircuitOpenDuration,
+		MaxRetries:       DefaultHorizonMaxRetries,
+		InitialBackoff:   DefaultHorizonInitialBackoff,
+		MaxBackoff:       DefaultHorizonMaxBackoff,
+		RequestTimeout:   DefaultHorizonRequestTimeout,
+		BreakerThreshold: DefaultHorizonBreakerThreshold,
+		BreakerCooldown:  DefaultHorizonBreakerCooldown,
 	}
 }
 
-// RetryConfigFromEnv returns DefaultRetryConfig overridden by:
-//
-//	HORIZON_MAX_RETRIES                integer, clamped to [0, 10]
-//	HORIZON_RETRY_BACKOFF              duration ("1s") or plain seconds ("1")
-//	HORIZON_RETRY_MAX_BACKOFF          duration or plain seconds
-//	HORIZON_CIRCUIT_FAILURE_THRESHOLD  integer; negative disables the breaker
-//	HORIZON_CIRCUIT_OPEN_DURATION      duration or plain seconds
-//
-// Unparseable values keep the default instead of failing startup.
-func RetryConfigFromEnv() RetryConfig {
-	cfg := DefaultRetryConfig()
-	if v := os.Getenv("HORIZON_MAX_RETRIES"); v != "" {
-		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-			cfg.MaxRetries = n
-		}
-	}
-	if d, ok := parseEnvDuration(os.Getenv("HORIZON_RETRY_BACKOFF")); ok {
-		cfg.BaseBackoff = d
-	}
-	if d, ok := parseEnvDuration(os.Getenv("HORIZON_RETRY_MAX_BACKOFF")); ok {
-		cfg.MaxBackoff = d
-	}
-	if v := os.Getenv("HORIZON_CIRCUIT_FAILURE_THRESHOLD"); v != "" {
-		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-			cfg.CircuitFailureThreshold = n
-		}
-	}
-	if d, ok := parseEnvDuration(os.Getenv("HORIZON_CIRCUIT_OPEN_DURATION")); ok {
-		cfg.CircuitOpenDuration = d
-	}
-	return cfg.normalized()
-}
-
-func parseEnvDuration(v string) (time.Duration, bool) {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return 0, false
-	}
-	if d, err := time.ParseDuration(v); err == nil {
-		return d, d > 0
-	}
-	if secs, err := strconv.ParseFloat(v, 64); err == nil && secs > 0 {
-		return time.Duration(secs * float64(time.Second)), true
-	}
-	return 0, false
-}
-
-// normalized fills defaults and clamps unsafe values.
-func (c RetryConfig) normalized() RetryConfig {
+// withDefaults fills zero or invalid fields from DefaultRetryConfig.
+func (c RetryConfig) withDefaults() RetryConfig {
+	d := DefaultRetryConfig()
 	if c.MaxRetries < 0 {
-		c.MaxRetries = 0
+		c.MaxRetries = d.MaxRetries
 	}
-	if c.MaxRetries > maxAllowedRetries {
-		c.MaxRetries = maxAllowedRetries
-	}
-	if c.BaseBackoff <= 0 {
-		c.BaseBackoff = defaultBaseBackoff
+	if c.InitialBackoff <= 0 {
+		c.InitialBackoff = d.InitialBackoff
 	}
 	if c.MaxBackoff <= 0 {
-		c.MaxBackoff = defaultMaxBackoff
+		c.MaxBackoff = d.MaxBackoff
 	}
-	if c.MaxBackoff < c.BaseBackoff {
-		c.MaxBackoff = c.BaseBackoff
+	if c.RequestTimeout <= 0 {
+		c.RequestTimeout = d.RequestTimeout
 	}
-	if c.CircuitFailureThreshold == 0 {
-		c.CircuitFailureThreshold = defaultCircuitFailureThreshold
+	if c.BreakerThreshold <= 0 {
+		c.BreakerThreshold = d.BreakerThreshold
 	}
-	if c.CircuitOpenDuration <= 0 {
-		c.CircuitOpenDuration = defaultCircuitOpenDuration
+	if c.BreakerCooldown <= 0 {
+		c.BreakerCooldown = d.BreakerCooldown
 	}
 	return c
 }
 
-// IsRetryableStatus reports whether an HTTP status is transient for Horizon:
-// 429 (rate limited) and 5xx (server-side) are retried; every other 4xx is a
-// permanent client error and is not.
-func IsRetryableStatus(statusCode int) bool {
-	return statusCode == http.StatusTooManyRequests || statusCode >= 500
-}
-
-func retryReason(statusCode int) string {
-	switch {
-	case statusCode == http.StatusTooManyRequests:
-		return RetryReasonStatus429
-	case statusCode >= 500:
-		return RetryReasonStatus5xx
-	default:
-		return RetryReasonNetworkError
+// newBackOff builds a deterministic exponential backoff (no jitter) so the
+// schedule is exactly InitialBackoff, 2x, 4x, ... capped at MaxBackoff.
+func (c RetryConfig) newBackOff() backoff.BackOff {
+	return &backoff.ExponentialBackOff{
+		InitialInterval:     c.InitialBackoff,
+		RandomizationFactor: 0,
+		Multiplier:          2,
+		MaxInterval:         c.MaxBackoff,
 	}
 }
 
-// backoffFor returns the wait before retry attempt (0-based):
-// BaseBackoff, 2*BaseBackoff, 4*BaseBackoff, ... capped at MaxBackoff.
-func (c RetryConfig) backoffFor(attempt int) time.Duration {
-	wait := c.BaseBackoff
-	for i := 0; i < attempt; i++ {
-		wait *= 2
-		if wait >= c.MaxBackoff || wait <= 0 { // cap, and guard overflow
-			return c.MaxBackoff
-		}
+// retryAfterBackOff wraps the exponential schedule so a Retry-After header
+// on a retryable 5xx can raise the next wait (never lower it), capped at
+// MaxBackoff. 429 stays unretried by design; this only applies to 5xx.
+type retryAfterBackOff struct {
+	inner   backoff.BackOff
+	max     time.Duration
+	mu      sync.Mutex
+	pending time.Duration
+}
+
+func (b *retryAfterBackOff) set(d time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if d > b.pending {
+		b.pending = d
 	}
-	if wait > c.MaxBackoff {
-		return c.MaxBackoff
+}
+
+func (b *retryAfterBackOff) NextBackOff() time.Duration {
+	d := b.inner.NextBackOff()
+	b.mu.Lock()
+	if b.pending > d {
+		d = b.pending
 	}
-	return wait
+	b.pending = 0
+	b.mu.Unlock()
+	if b.max > 0 && d > b.max {
+		d = b.max
+	}
+	return d
+}
+
+func (b *retryAfterBackOff) Reset() {
+	b.inner.Reset()
+	b.mu.Lock()
+	b.pending = 0
+	b.mu.Unlock()
 }
 
 // parseRetryAfter reads a Retry-After header (delta-seconds or HTTP-date).
@@ -231,8 +168,8 @@ func parseRetryAfter(resp *http.Response, now time.Time) (time.Duration, bool) {
 		}
 		return time.Duration(secs) * time.Second, true
 	}
-	if t, err := http.ParseTime(v); err == nil {
-		if d := t.Sub(now); d > 0 {
+	if when, err := http.ParseTime(v); err == nil {
+		if d := when.Sub(now); d > 0 {
 			return d, true
 		}
 		return 0, true
@@ -240,236 +177,328 @@ func parseRetryAfter(resp *http.Response, now time.Time) (time.Duration, bool) {
 	return 0, false
 }
 
-// isPermanentNetworkError reports errors retrying cannot fix (TLS trust
-// failures). Timeouts, resets and DNS failures are treated as transient.
-func isPermanentNetworkError(err error) bool {
-	var certInvalid x509.CertificateInvalidError
-	var unknownAuthority x509.UnknownAuthorityError
-	var hostnameErr x509.HostnameError
-	return errors.As(err, &certInvalid) ||
-		errors.As(err, &unknownAuthority) ||
-		errors.As(err, &hostnameErr)
+// ============================================================
+// Circuit breaker
+// ============================================================
+
+// CircuitState is the state of a CircuitBreaker.
+type CircuitState int
+
+const (
+	CircuitClosed CircuitState = iota
+	CircuitHalfOpen
+	CircuitOpen
+)
+
+func (s CircuitState) String() string {
+	switch s {
+	case CircuitClosed:
+		return "closed"
+	case CircuitHalfOpen:
+		return "half_open"
+	case CircuitOpen:
+		return "open"
+	default:
+		return "unknown"
+	}
 }
 
-// circuitBreaker stops requests to a Horizon instance that keeps failing
-// transiently, then allows one half-open probe after the open duration.
-type circuitBreaker struct {
+// CircuitBreaker trips after a run of consecutive failures and lets a single
+// probe through once the cooldown has elapsed.
+type CircuitBreaker struct {
 	mu            sync.Mutex
-	threshold     int
-	openDuration  time.Duration
-	now           func() time.Time
+	state         CircuitState
 	failures      int
-	openUntil     time.Time
+	threshold     int
+	cooldown      time.Duration
+	openedAt      time.Time
 	probeInFlight bool
+	now           func() time.Time
+	onChange      func(CircuitState)
 }
 
-func newCircuitBreaker(cfg RetryConfig) *circuitBreaker {
-	now := cfg.now
-	if now == nil {
-		now = time.Now
-	}
-	return &circuitBreaker{
-		threshold:    cfg.CircuitFailureThreshold,
-		openDuration: cfg.CircuitOpenDuration,
-		now:          now,
+// NewCircuitBreaker creates a closed breaker. onChange may be nil.
+func NewCircuitBreaker(threshold int, cooldown time.Duration, onChange func(CircuitState)) *CircuitBreaker {
+	return &CircuitBreaker{
+		threshold: threshold,
+		cooldown:  cooldown,
+		now:       time.Now,
+		onChange:  onChange,
 	}
 }
 
-// allow reports whether a request may proceed. While open (or while the
-// single half-open probe is in flight) it returns ErrCircuitOpen.
-func (b *circuitBreaker) allow() error {
-	if b.threshold < 0 {
-		return nil // breaker disabled
-	}
+// State returns the current state.
+func (b *CircuitBreaker) State() CircuitState {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.failures < b.threshold {
-		return nil
-	}
-	if b.now().Before(b.openUntil) {
-		return ErrCircuitOpen
-	}
-	// Open duration elapsed: half-open, one probe at a time.
-	if b.probeInFlight {
-		return ErrCircuitOpen
-	}
-	b.probeInFlight = true
-	return nil
+	return b.state
 }
 
-// recordReachable closes the breaker: Horizon answered (even with a 4xx), so
-// it is not down.
-func (b *circuitBreaker) recordReachable() {
+// Allow reports whether a request may be attempted.
+func (b *CircuitBreaker) Allow() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	switch b.state {
+	case CircuitOpen:
+		if b.now().Sub(b.openedAt) < b.cooldown {
+			return false
+		}
+		b.setState(CircuitHalfOpen)
+		b.probeInFlight = true
+		return true
+	case CircuitHalfOpen:
+		if b.probeInFlight {
+			return false
+		}
+		b.probeInFlight = true
+		return true
+	default:
+		return true
+	}
+}
+
+// Success records an attempt that reached a healthy Horizon (2xx-4xx).
+func (b *CircuitBreaker) Success() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.failures = 0
-	b.openUntil = time.Time{}
 	b.probeInFlight = false
+	if b.state != CircuitClosed {
+		b.setState(CircuitClosed)
+	}
 }
 
-// recordFailure counts one logical request that failed transiently after all
-// retries. It reports whether this failure (re)opened the breaker.
-func (b *circuitBreaker) recordFailure() bool {
-	if b.threshold < 0 {
-		return false
-	}
+// Failure records an attempt that failed with a 5xx or network error.
+func (b *CircuitBreaker) Failure() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.probeInFlight = false
 	b.failures++
-	b.probeInFlight = false
-	if b.failures >= b.threshold {
-		b.openUntil = b.now().Add(b.openDuration)
-		return true
+	if b.state == CircuitHalfOpen || (b.state == CircuitClosed && b.failures >= b.threshold) {
+		b.openedAt = b.now()
+		b.setState(CircuitOpen)
 	}
-	return false
 }
 
-// releaseProbe frees the half-open probe slot without counting a failure
-// (e.g. the caller cancelled its context).
-func (b *circuitBreaker) releaseProbe() {
+// Release frees a half-open probe slot without judging Horizon's health, e.g.
+// when the caller canceled the request.
+func (b *CircuitBreaker) Release() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.probeInFlight = false
 }
 
-// RetryTransport is an http.RoundTripper adding bounded exponential-backoff
-// retries and a circuit breaker around a base transport. It is safe for
-// concurrent use; share one instance (via one http.Client) so the breaker
-// sees all Horizon traffic.
-type RetryTransport struct {
-	Base   http.RoundTripper
-	Config RetryConfig
-
-	breaker *circuitBreaker
+func (b *CircuitBreaker) setState(s CircuitState) {
+	b.state = s
+	if s == CircuitClosed {
+		b.failures = 0
+	}
+	if b.onChange != nil {
+		b.onChange(s)
+	}
 }
 
-// NewRetryTransport wraps base (nil means http.DefaultTransport).
-func NewRetryTransport(base http.RoundTripper, cfg RetryConfig) *RetryTransport {
+// ============================================================
+// Retry transport
+// ============================================================
+
+// retryableStatusError carries a retryable 5xx response through backoff.Retry
+// so the last response can be returned to the caller unchanged.
+type retryableStatusError struct {
+	resp *http.Response
+}
+
+func (e *retryableStatusError) Error() string {
+	return fmt.Sprintf("horizon returned %s", e.resp.Status)
+}
+
+// RetryTransport wraps an http.RoundTripper with retry and circuit breaking.
+type RetryTransport struct {
+	base    http.RoundTripper
+	cfg     RetryConfig
+	breaker *CircuitBreaker
+	logger  *zap.Logger
+}
+
+// NewRetryTransport wraps base (http.DefaultTransport when nil).
+func NewRetryTransport(base http.RoundTripper, cfg RetryConfig, logger *zap.Logger) *RetryTransport {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	cfg = cfg.normalized()
-	return &RetryTransport{
-		Base:    base,
-		Config:  cfg,
-		breaker: newCircuitBreaker(cfg),
+	if logger == nil {
+		logger = zap.NewNop()
 	}
+	cfg = cfg.withDefaults()
+	breaker := NewCircuitBreaker(cfg.BreakerThreshold, cfg.BreakerCooldown, func(s CircuitState) {
+		metrics.SetHorizonCircuitState(int(s), s.String())
+		logger.Warn("horizon circuit breaker state changed", zap.String("state", s.String()))
+	})
+	return &RetryTransport{base: base, cfg: cfg, breaker: breaker, logger: logger}
 }
 
-func (t *RetryTransport) logger() *log.Logger {
-	if t.Config.Logger != nil {
-		return t.Config.Logger
-	}
-	return log.Default()
+// Breaker exposes the transport's circuit breaker (for health checks and tests).
+func (t *RetryTransport) Breaker() *CircuitBreaker {
+	return t.breaker
 }
 
-func (t *RetryTransport) sleep(ctx context.Context, d time.Duration) error {
-	if t.Config.sleep != nil {
-		return t.Config.sleep(ctx, d)
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
-}
-
-func (t *RetryTransport) now() time.Time {
-	if t.Config.now != nil {
-		return t.Config.now()
-	}
-	return time.Now()
-}
-
-// RoundTrip executes the request, retrying transient failures of idempotent
-// (GET/HEAD) requests up to Config.MaxRetries times. The final response or
-// error is returned untouched, so callers keep Horizon's problem details.
+// RoundTrip implements http.RoundTripper.
 func (t *RetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if err := t.breaker.allow(); err != nil {
-		return nil, err
+	ctx := req.Context()
+	maxTries := uint(t.cfg.MaxRetries + 1)
+	// A request body that cannot be replayed can only be sent once.
+	if req.Body != nil && req.Body != http.NoBody && req.GetBody == nil {
+		maxTries = 1
 	}
 
-	cfg := t.Config
-	idempotent := req.Method == http.MethodGet || req.Method == http.MethodHead
-	replayable := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
-	maxAttempts := 1
-	if idempotent && replayable {
-		maxAttempts += cfg.MaxRetries
-	}
+	attempt := 0
+	var lastReason string
+	bo := &retryAfterBackOff{inner: t.cfg.newBackOff(), max: t.cfg.MaxBackoff}
 
-	for attempt := 0; ; attempt++ {
-		attemptReq := req.Clone(req.Context())
-		if req.GetBody != nil {
+	operation := func() (*http.Response, error) {
+		attempt++
+		if !t.breaker.Allow() {
+			return nil, backoff.Permanent(ErrCircuitOpen)
+		}
+
+		attemptReq := req
+		if attempt > 1 && req.GetBody != nil {
 			body, err := req.GetBody()
 			if err != nil {
-				t.breaker.releaseProbe()
-				return nil, fmt.Errorf("replay horizon request body: %w", err)
+				t.breaker.Release()
+				return nil, backoff.Permanent(err)
 			}
+			attemptReq = req.Clone(ctx)
 			attemptReq.Body = body
 		}
 
-		resp, err := t.Base.RoundTrip(attemptReq)
-
-		if err == nil && !IsRetryableStatus(resp.StatusCode) {
-			t.breaker.recordReachable()
-			return resp, nil
-		}
-		if err != nil && (req.Context().Err() != nil || isPermanentNetworkError(err)) {
-			// Caller cancelled/timed out, or retrying cannot fix this.
-			t.breaker.releaseProbe()
-			return resp, err
-		}
-
-		if attempt >= maxAttempts-1 {
-			if t.breaker.recordFailure() && cfg.OnCircuitOpen != nil {
-				cfg.OnCircuitOpen()
-			}
-			return resp, err
-		}
-
-		wait := cfg.backoffFor(attempt)
-		if retryAfter, ok := parseRetryAfter(resp, t.now()); ok && retryAfter > wait {
-			wait = retryAfter
-			if wait > cfg.MaxBackoff {
-				wait = cfg.MaxBackoff
-			}
-		}
-
-		statusCode := 0
-		if resp != nil {
-			statusCode = resp.StatusCode
-			// Drain (bounded) and close so the connection can be reused.
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-		}
-
-		event := RetryEvent{
-			Attempt:    attempt + 1,
-			Method:     req.Method,
-			Host:       req.URL.Host,
-			Path:       req.URL.Path,
-			StatusCode: statusCode,
-			Err:        err,
-			Wait:       wait,
-			Reason:     retryReason(statusCode),
-		}
-		if cfg.OnRetry != nil {
-			cfg.OnRetry(event)
-		}
+		resp, err := t.base.RoundTrip(attemptReq)
 		if err != nil {
-			t.logger().Printf("stellar horizon retry %d/%d: %s %s%s network error: %v; waiting %s",
-				event.Attempt, cfg.MaxRetries, event.Method, event.Host, event.Path, err, wait)
-		} else {
-			t.logger().Printf("stellar horizon retry %d/%d: %s %s%s returned %d; waiting %s",
-				event.Attempt, cfg.MaxRetries, event.Method, event.Host, event.Path, statusCode, wait)
+			if ctx.Err() == nil && isRetryableNetworkError(err) {
+				t.breaker.Failure()
+				lastReason = reasonNetworkError
+				return nil, err
+			}
+			t.breaker.Release()
+			return nil, backoff.Permanent(err)
 		}
 
-		if sleepErr := t.sleep(req.Context(), wait); sleepErr != nil {
-			t.breaker.releaseProbe()
-			return nil, sleepErr
+		if isRetryableStatus(resp.StatusCode) {
+			t.breaker.Failure()
+			lastReason = reasonServerError
+			if wait, ok := parseRetryAfter(resp, time.Now()); ok {
+				bo.set(wait)
+			}
+			return resp, &retryableStatusError{resp: resp}
 		}
+
+		t.breaker.Success()
+		return resp, nil
+	}
+
+	notify := func(err error, wait time.Duration) {
+		var statusErr *retryableStatusError
+		if errors.As(err, &statusErr) {
+			// Discard the failed response before retrying so the connection is reused.
+			_, _ = io.Copy(io.Discard, statusErr.resp.Body)
+			_ = statusErr.resp.Body.Close()
+		}
+		metrics.RecordHorizonRetry(lastReason)
+		t.logger.Warn("retrying horizon request",
+			zap.String("method", req.Method),
+			zap.String("host", req.URL.Host),
+			zap.String("path", req.URL.Path),
+			zap.Int("attempt", attempt),
+			zap.Uint("max_attempts", maxTries),
+			zap.String("reason", lastReason),
+			zap.Duration("backoff", wait),
+			zap.Error(err),
+		)
+	}
+
+	resp, err := backoff.Retry(ctx, operation,
+		backoff.WithBackOff(bo),
+		backoff.WithMaxTries(maxTries),
+		backoff.WithMaxElapsedTime(0),
+		backoff.WithNotify(notify),
+	)
+
+	var statusErr *retryableStatusError
+	switch {
+	case err == nil:
+		metrics.RecordHorizonRequest(outcomeForStatus(resp.StatusCode))
+		return resp, nil
+	case errors.As(err, &statusErr):
+		// Out of retries on a 5xx: hand the response to horizonclient so it can
+		// decode the Horizon problem document as usual.
+		t.exhausted(req, attempt, reasonServerError, err)
+		metrics.RecordHorizonRequest("server_error")
+		return statusErr.resp, nil
+	}
+
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	switch {
+	case errors.Is(err, ErrCircuitOpen):
+		metrics.RecordHorizonRequest("circuit_open")
+	case ctx.Err() != nil:
+		metrics.RecordHorizonRequest("canceled")
+	default:
+		if lastReason == reasonNetworkError {
+			t.exhausted(req, attempt, reasonNetworkError, err)
+		}
+		metrics.RecordHorizonRequest("network_error")
+	}
+	return nil, err
+}
+
+func (t *RetryTransport) exhausted(req *http.Request, attempts int, reason string, err error) {
+	if attempts <= 1 {
+		return
+	}
+	metrics.RecordHorizonRetriesExhausted(reason)
+	t.logger.Error("horizon request failed after retries",
+		zap.String("method", req.Method),
+		zap.String("host", req.URL.Host),
+		zap.String("path", req.URL.Path),
+		zap.Int("attempts", attempts),
+		zap.String("reason", reason),
+		zap.Error(err),
+	)
+}
+
+// isRetryableStatus reports whether an HTTP status is a transient server error.
+// 4xx responses are client errors and never retried; 501 is permanent.
+func isRetryableStatus(code int) bool {
+	return code >= 500 && code != http.StatusNotImplemented
+}
+
+// isRetryableNetworkError reports whether err is a transient transport failure.
+func isRetryableNetworkError(err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr)
+}
+
+func outcomeForStatus(code int) string {
+	switch {
+	case code >= 500:
+		return "server_error"
+	case code >= 400:
+		return "client_error"
+	default:
+		return "success"
 	}
 }

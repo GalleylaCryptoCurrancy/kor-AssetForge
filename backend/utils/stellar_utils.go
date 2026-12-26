@@ -7,7 +7,6 @@ import (
 	"os"
 	"time"
 
-	stellarsvc "github.com/parkerwinner/kor-AssetForge/services/stellar"
 	"github.com/stellar/go/clients/horizonclient"
 	rpcclient "github.com/stellar/go/clients/rpcclient"
 	"github.com/stellar/go/keypair"
@@ -16,6 +15,7 @@ import (
 	"github.com/stellar/go/strkey"
 	"github.com/stellar/go/txnbuild"
 	"github.com/stellar/go/xdr"
+	stellarsvc "github.com/parkerwinner/kor-AssetForge/services/stellar"
 )
 
 const (
@@ -57,16 +57,14 @@ type StellarClient struct {
 // key is loaded from STELLAR_SIGNER_SECRET when present; contract invocation
 // requires it.
 func NewStellarClient(horizonURL string, networkType string) (*StellarClient, error) {
-	return NewStellarClientWithRetry(horizonURL, networkType, stellarsvc.RetryConfigFromEnv())
-}
-
-// NewStellarClientWithRetry is NewStellarClient with an explicit Horizon
-// retry policy (#475). Horizon reads go through a retrying transport
-// (exponential backoff on 5xx/429/network errors, circuit breaker); an empty
-// horizonURL keeps the previous public-testnet default.
-func NewStellarClientWithRetry(horizonURL string, networkType string, retryCfg stellarsvc.RetryConfig) (*StellarClient, error) {
-	client := stellarsvc.NewHorizonClient(horizonURL, retryCfg)
+	client := horizonclient.DefaultTestNetClient
 	networkPass := network.TestNetworkPassphrase
+
+	if horizonURL != "" {
+		client = &horizonclient.Client{
+			HorizonURL: horizonURL,
+		}
+	}
 
 	if networkType == "public" {
 		networkPass = network.PublicNetworkPassphrase

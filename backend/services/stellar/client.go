@@ -1,65 +1,41 @@
 package stellar
 
 import (
+	"net"
 	"net/http"
 	"time"
 
 	"github.com/stellar/go/clients/horizonclient"
-
-	"github.com/parkerwinner/kor-AssetForge/metrics"
+	"go.uber.org/zap"
 )
 
-// Horizon client construction with retry logic (#475).
-//
-// Previously the backend used horizonclient.DefaultTestNetClient (or a bare
-// horizonclient.Client with no HTTP client), so a single transient Horizon
-// failure - a 5xx, a 429, or a network timeout - failed the whole operation.
-// NewHorizonClient keeps the same endpoint behaviour but routes requests
-// through RetryTransport: 3 retries with 1s/2s/4s exponential backoff for
-// transient failures of idempotent reads, a circuit breaker, per-retry
-// logging, and Prometheus counters (stellar_horizon_retries_total,
-// stellar_horizon_circuit_open_total).
-
-// DefaultHorizonURL is the public testnet Horizon endpoint, matching
-// horizonclient.DefaultTestNetClient.
-const DefaultHorizonURL = "https://horizon-testnet.stellar.org/"
-
-// horizonHTTPTimeout bounds one logical Horizon request including retries
-// and backoff waits. It matches horizonclient.HorizonTimeout (60s).
-const horizonHTTPTimeout = 60 * time.Second
-
-// NewHorizonHTTPClient returns an http.Client whose transport retries
-// transient Horizon failures per cfg and records retry metrics.
-func NewHorizonHTTPClient(cfg RetryConfig) *http.Client {
-	onRetry := cfg.OnRetry
-	cfg.OnRetry = func(event RetryEvent) {
-		metrics.RecordStellarRetry(event.Reason)
-		if onRetry != nil {
-			onRetry(event)
-		}
-	}
-	onCircuitOpen := cfg.OnCircuitOpen
-	cfg.OnCircuitOpen = func() {
-		metrics.RecordStellarCircuitOpen()
-		if onCircuitOpen != nil {
-			onCircuitOpen()
-		}
-	}
-	return &http.Client{
-		Transport: NewRetryTransport(http.DefaultTransport, cfg),
-		Timeout:   horizonHTTPTimeout,
-	}
-}
-
-// NewHorizonClient returns a Horizon client for horizonURL (empty means the
-// public testnet endpoint, as before) with retry logic configured by cfg.
-// Share the returned client so the circuit breaker sees all Horizon traffic.
-func NewHorizonClient(horizonURL string, cfg RetryConfig) *horizonclient.Client {
+// NewHorizonClient returns a Horizon client whose HTTP calls go through
+// RetryTransport, giving every horizonclient method exponential-backoff
+// retries and circuit breaking (#475).
+func NewHorizonClient(horizonURL string, cfg RetryConfig, logger *zap.Logger) *horizonclient.Client {
+	cfg = cfg.withDefaults()
 	if horizonURL == "" {
-		horizonURL = DefaultHorizonURL
+		// Preserve the previous public-testnet default for direct callers;
+		// config.InitStellarClient passes the utils client's URL through.
+		horizonURL = horizonclient.DefaultTestNetClient.HorizonURL
 	}
 	return &horizonclient.Client{
 		HorizonURL: horizonURL,
-		HTTP:       NewHorizonHTTPClient(cfg),
+		HTTP: &http.Client{
+			Transport: NewRetryTransport(newHorizonBaseTransport(cfg), cfg, logger),
+		},
 	}
+}
+
+// newHorizonBaseTransport bounds each attempt so a hung Horizon surfaces as a
+// retryable timeout instead of consuming the caller's whole deadline.
+func newHorizonBaseTransport(cfg RetryConfig) *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	transport.TLSHandshakeTimeout = 5 * time.Second
+	transport.ResponseHeaderTimeout = cfg.RequestTimeout
+	return transport
 }

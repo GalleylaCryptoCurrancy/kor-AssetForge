@@ -17,6 +17,50 @@ type Query {
   analyticsSummary: AnalyticsSummary
 }
 
+type Mutation {
+  createAsset(input: CreateAssetInput!): Asset
+  updateAsset(input: UpdateAssetInput!): Asset
+  createMarketplaceListing(input: CreateMarketplaceListingInput!): MarketplaceListing
+  updateMarketplaceListing(input: UpdateMarketplaceListingInput!): MarketplaceListing
+}
+
+input CreateAssetInput {
+  name: String!
+  symbol: String!
+  assetType: String!
+  ownerAddress: String
+  totalSupply: Int!
+  metadata: String
+}
+
+input UpdateAssetInput {
+  id: ID!
+  name: String
+  metadata: String
+}
+
+input CreateMarketplaceListingInput {
+  assetId: ID!
+  sellerAddress: String
+  amount: Int!
+  pricePerUnit: Int!
+}
+
+input UpdateMarketplaceListingInput {
+  id: ID!
+  active: Boolean
+  pricePerUnit: Int
+}
+
+type MarketplaceListing {
+  id: ID!
+  assetId: ID!
+  sellerAddress: String
+  amount: Int!
+  pricePerUnit: Int!
+  active: Boolean!
+}
+
 """Relay-style connection for Asset pagination."""
 type AssetConnection {
   edges: [AssetEdge!]!

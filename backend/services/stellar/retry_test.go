@@ -4,344 +4,311 @@ import (
 	"context"
 	"errors"
 	"io"
-	"log"
 	"net/http"
+	"net/http/httptest"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stellar/go/clients/horizonclient"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-// scriptedTransport returns queued responses/errors and counts calls.
-type scriptedTransport struct {
-	mu     sync.Mutex
-	steps  []func(req *http.Request) (*http.Response, error)
-	calls  int
-	closed int
-}
-
-func (s *scriptedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.calls++
-	if len(s.steps) == 0 {
-		return statusResponse(http.StatusOK, "ok", s), nil
-	}
-	step := s.steps[0]
-	s.steps = s.steps[1:]
-	return step(req)
-}
-
-type trackingBody struct {
-	io.Reader
-	onClose func()
-}
-
-func (b *trackingBody) Close() error {
-	if b.onClose != nil {
-		b.onClose()
-	}
-	return nil
-}
-
-func statusResponse(code int, body string, s *scriptedTransport) *http.Response {
-	return &http.Response{
-		StatusCode: code,
-		Header:     make(http.Header),
-		Body: &trackingBody{
-			Reader: strings.NewReader(body),
-			onClose: func() {
-				if s != nil {
-					s.closed++
-				}
-			},
-		},
+func fastConfig() RetryConfig {
+	return RetryConfig{
+		MaxRetries:       3,
+		InitialBackoff:   10 * time.Millisecond,
+		MaxBackoff:       time.Second,
+		RequestTimeout:   200 * time.Millisecond,
+		BreakerThreshold: 100,
+		BreakerCooldown:  time.Minute,
 	}
 }
 
-func respond(code int) func(req *http.Request) (*http.Response, error) {
-	return func(req *http.Request) (*http.Response, error) {
-		return statusResponse(code, http.StatusText(code), nil), nil
-	}
+func newTestClient(cfg RetryConfig) (*http.Client, *RetryTransport) {
+	transport := NewRetryTransport(newHorizonBaseTransport(cfg.withDefaults()), cfg, nil)
+	return &http.Client{Transport: transport}, transport
 }
 
-func failWith(err error) func(req *http.Request) (*http.Response, error) {
-	return func(req *http.Request) (*http.Response, error) { return nil, err }
+func TestDefaultBackoffScheduleIs1s2s4s(t *testing.T) {
+	b := DefaultRetryConfig().newBackOff()
+	assert.Equal(t, time.Second, b.NextBackOff())
+	assert.Equal(t, 2*time.Second, b.NextBackOff())
+	assert.Equal(t, 4*time.Second, b.NextBackOff())
 }
 
-// testConfig records backoff waits instead of sleeping.
-func testConfig(waits *[]time.Duration) RetryConfig {
-	cfg := DefaultRetryConfig()
-	cfg.Logger = log.New(io.Discard, "", 0)
-	cfg.sleep = func(ctx context.Context, d time.Duration) error {
-		*waits = append(*waits, d)
-		return nil
-	}
-	return cfg
-}
-
-func getRequest(t *testing.T) *http.Request {
-	t.Helper()
-	req, err := http.NewRequest(http.MethodGet,
-		"https://horizon-testnet.stellar.org/accounts/GABC", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return req
-}
-
-func TestRetrySucceedsAfterTransient5xx(t *testing.T) {
-	base := &scriptedTransport{steps: []func(*http.Request) (*http.Response, error){
-		respond(http.StatusInternalServerError),
-		respond(http.StatusBadGateway),
-		respond(http.StatusOK),
-	}}
-	var waits []time.Duration
-	var events []RetryEvent
-	cfg := testConfig(&waits)
-	cfg.OnRetry = func(e RetryEvent) { events = append(events, e) }
-
-	resp, err := NewRetryTransport(base, cfg).RoundTrip(getRequest(t))
-	if err != nil {
-		t.Fatalf("RoundTrip error: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-	if base.calls != 3 {
-		t.Fatalf("calls = %d, want 3 (1 attempt + 2 retries)", base.calls)
-	}
-	if len(waits) != 2 || waits[0] != time.Second || waits[1] != 2*time.Second {
-		t.Fatalf("waits = %v, want [1s 2s]", waits)
-	}
-	if len(events) != 2 || events[0].Reason != RetryReasonStatus5xx {
-		t.Fatalf("events = %+v, want 2 status_5xx retries", events)
-	}
-}
-
-func TestRetryExhaustsWithExponentialBackoff(t *testing.T) {
-	netErr := errors.New("connection reset by peer")
-	base := &scriptedTransport{steps: []func(*http.Request) (*http.Response, error){
-		failWith(netErr), failWith(netErr), failWith(netErr), failWith(netErr),
-	}}
-	var waits []time.Duration
-	_, err := NewRetryTransport(base, testConfig(&waits)).RoundTrip(getRequest(t))
-	if !errors.Is(err, netErr) {
-		t.Fatalf("err = %v, want last network error", err)
-	}
-	if base.calls != 4 {
-		t.Fatalf("calls = %d, want 4 (1 attempt + 3 retries)", base.calls)
-	}
-	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
-	if len(waits) != len(want) {
-		t.Fatalf("waits = %v, want %v", waits, want)
-	}
-	for i := range want {
-		if waits[i] != want[i] {
-			t.Fatalf("waits = %v, want %v (1s, 2s, 4s)", waits, want)
+func TestRetriesServerErrorsThenSucceeds(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
 		}
-	}
-}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
 
-func TestRetryReturnsLast5xxResponse(t *testing.T) {
-	base := &scriptedTransport{steps: []func(*http.Request) (*http.Response, error){
-		respond(http.StatusServiceUnavailable),
-		respond(http.StatusServiceUnavailable),
-		respond(http.StatusServiceUnavailable),
-		respond(http.StatusServiceUnavailable),
-	}}
-	var waits []time.Duration
-	resp, err := NewRetryTransport(base, testConfig(&waits)).RoundTrip(getRequest(t))
-	if err != nil {
-		t.Fatalf("RoundTrip error: %v", err)
-	}
+	client, _ := newTestClient(fastConfig())
+	resp, err := client.Get(srv.URL)
+	require.NoError(t, err)
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("status = %d, want final 503 preserved for caller", resp.StatusCode)
-	}
-	if base.calls != 4 {
-		t.Fatalf("calls = %d, want 4", base.calls)
-	}
+
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.EqualValues(t, 3, atomic.LoadInt32(&calls))
 }
 
-func TestClientErrorsAreNotRetried(t *testing.T) {
-	for _, code := range []int{400, 401, 403, 404, 422} {
-		base := &scriptedTransport{steps: []func(*http.Request) (*http.Response, error){
-			respond(code), respond(http.StatusOK),
-		}}
-		var waits []time.Duration
-		resp, err := NewRetryTransport(base, testConfig(&waits)).RoundTrip(getRequest(t))
-		if err != nil {
-			t.Fatalf("status %d: error %v", code, err)
-		}
+func TestStopsAfterMaxRetriesAndReturnsLastResponse(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("bad gateway"))
+	}))
+	defer srv.Close()
+
+	client, _ := newTestClient(fastConfig())
+	resp, err := client.Get(srv.URL)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	assert.Equal(t, http.StatusBadGateway, resp.StatusCode)
+	assert.Equal(t, "bad gateway", string(body))
+	assert.EqualValues(t, 4, atomic.LoadInt32(&calls), "1 attempt + 3 retries")
+}
+
+func TestDoesNotRetryClientErrors(t *testing.T) {
+	for _, code := range []int{http.StatusBadRequest, http.StatusNotFound, http.StatusTooManyRequests} {
+		var calls int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&calls, 1)
+			w.WriteHeader(code)
+		}))
+
+		client, _ := newTestClient(fastConfig())
+		resp, err := client.Get(srv.URL)
+		require.NoError(t, err)
 		resp.Body.Close()
-		if resp.StatusCode != code || base.calls != 1 || len(waits) != 0 {
-			t.Fatalf("status %d: got status=%d calls=%d waits=%v, want no retry",
-				code, resp.StatusCode, base.calls, waits)
-		}
+		srv.Close()
+
+		assert.Equal(t, code, resp.StatusCode)
+		assert.EqualValues(t, 1, atomic.LoadInt32(&calls), "status %d must not be retried", code)
 	}
 }
 
-func TestRateLimit429IsRetriedAndHonoursRetryAfter(t *testing.T) {
-	base := &scriptedTransport{steps: []func(*http.Request) (*http.Response, error){
-		func(req *http.Request) (*http.Response, error) {
-			resp := statusResponse(http.StatusTooManyRequests, "slow down", nil)
-			resp.Header.Set("Retry-After", "7")
-			return resp, nil
-		},
-		respond(http.StatusOK),
-	}}
-	var waits []time.Duration
-	var events []RetryEvent
-	cfg := testConfig(&waits)
-	cfg.OnRetry = func(e RetryEvent) { events = append(events, e) }
-	resp, err := NewRetryTransport(base, cfg).RoundTrip(getRequest(t))
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestRetriesTimeouts(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			time.Sleep(500 * time.Millisecond) // exceeds RequestTimeout
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	client, _ := newTestClient(fastConfig())
+	resp, err := client.Get(srv.URL)
+	require.NoError(t, err)
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || base.calls != 2 {
-		t.Fatalf("status=%d calls=%d, want 200 after 1 retry", resp.StatusCode, base.calls)
-	}
-	if len(waits) != 1 || waits[0] != 7*time.Second {
-		t.Fatalf("waits = %v, want [7s] from Retry-After", waits)
-	}
-	if len(events) != 1 || events[0].Reason != RetryReasonStatus429 {
-		t.Fatalf("events = %+v, want one status_429 retry", events)
-	}
+
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.EqualValues(t, 2, atomic.LoadInt32(&calls))
 }
 
-func TestNonIdempotentPostIsNotRetried(t *testing.T) {
-	base := &scriptedTransport{steps: []func(*http.Request) (*http.Response, error){
-		respond(http.StatusInternalServerError), respond(http.StatusOK),
-	}}
-	var waits []time.Duration
-	req, err := http.NewRequest(http.MethodPost,
-		"https://horizon-testnet.stellar.org/transactions",
-		strings.NewReader("tx=AAAA"))
-	if err != nil {
-		t.Fatal(err)
+func TestRetriesConnectionRefused(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	url := srv.URL
+	srv.Close() // nothing listening any more
+
+	cfg := fastConfig()
+	cfg.MaxRetries = 2
+	client, transport := newTestClient(cfg)
+	_, err := client.Get(url)
+	require.Error(t, err)
+	assert.False(t, errors.Is(err, ErrCircuitOpen))
+	assert.Equal(t, CircuitClosed, transport.Breaker().State())
+}
+
+func TestReplaysRequestBodyOnRetry(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		assert.Equal(t, "tx=AAAA", string(body))
+		if atomic.AddInt32(&calls, 1) == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	client, _ := newTestClient(fastConfig())
+	resp, err := client.Post(srv.URL, "application/x-www-form-urlencoded", strings.NewReader("tx=AAAA"))
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.EqualValues(t, 2, atomic.LoadInt32(&calls))
+}
+
+func TestRespectsCallerCancellation(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	cfg := fastConfig()
+	cfg.InitialBackoff = time.Second
+	client, _ := newTestClient(cfg)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+
+	start := time.Now()
+	_, err := client.Do(req)
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), 900*time.Millisecond, "must not wait out the full backoff")
+	assert.EqualValues(t, 1, atomic.LoadInt32(&calls))
+}
+
+func TestCircuitBreakerStopsRetryStorm(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	cfg := fastConfig()
+	cfg.BreakerThreshold = 2
+	client, transport := newTestClient(cfg)
+
+	_, err := client.Get(srv.URL)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrCircuitOpen))
+	assert.EqualValues(t, 2, atomic.LoadInt32(&calls), "breaker must cut retries short")
+	assert.Equal(t, CircuitOpen, transport.Breaker().State())
+
+	_, err = client.Get(srv.URL)
+	assert.True(t, errors.Is(err, ErrCircuitOpen))
+	assert.EqualValues(t, 2, atomic.LoadInt32(&calls), "open breaker must not reach Horizon")
+}
+
+func TestCircuitBreakerHalfOpenRecovery(t *testing.T) {
+	now := time.Unix(0, 0)
+	b := NewCircuitBreaker(1, 10*time.Second, nil)
+	b.now = func() time.Time { return now }
+
+	require.True(t, b.Allow())
+	b.Failure()
+	assert.Equal(t, CircuitOpen, b.State())
+	assert.False(t, b.Allow())
+
+	now = now.Add(11 * time.Second)
+	assert.True(t, b.Allow(), "probe allowed after cooldown")
+	assert.Equal(t, CircuitHalfOpen, b.State())
+	assert.False(t, b.Allow(), "only one probe at a time")
+
+	b.Success()
+	assert.Equal(t, CircuitClosed, b.State())
+	assert.True(t, b.Allow())
+
+	b.Failure()
+	now = now.Add(11 * time.Second)
+	require.True(t, b.Allow())
+	b.Failure()
+	assert.Equal(t, CircuitOpen, b.State(), "failed probe re-opens the breaker")
+}
+
+func TestHorizonClientUsesRetryTransport(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/hal+json")
+		_, _ = w.Write([]byte(`{"id":"GABC","account_id":"GABC","sequence":"1","balances":[]}`))
+	}))
+	defer srv.Close()
+
+	client := NewHorizonClient(srv.URL, fastConfig(), nil)
+	account, err := client.AccountDetail(horizonclient.AccountRequest{AccountID: "GABC"})
+	require.NoError(t, err)
+	assert.Equal(t, "GABC", account.AccountID)
+	assert.EqualValues(t, 2, atomic.LoadInt32(&calls))
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		header string
+		want   time.Duration
+		ok     bool
+	}{
+		{"", 0, false},
+		{"2", 2 * time.Second, true},
+		{"0", 0, true},
+		{"-1", 0, false},
+		{"garbage", 0, false},
+		{now.Add(3 * time.Second).Format(http.TimeFormat), 3 * time.Second, true},
+		{now.Add(-time.Minute).Format(http.TimeFormat), 0, true},
 	}
-	resp, err := NewRetryTransport(base, testConfig(&waits)).RoundTrip(req)
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range cases {
+		resp := &http.Response{Header: http.Header{}}
+		if tc.header != "" {
+			resp.Header.Set("Retry-After", tc.header)
+		}
+		got, ok := parseRetryAfter(resp, now)
+		assert.Equal(t, tc.ok, ok, "header %q", tc.header)
+		assert.Equal(t, tc.want, got, "header %q", tc.header)
 	}
+	_, ok := parseRetryAfter(nil, now)
+	assert.False(t, ok)
+}
+
+func TestRetryAfterBackOffRaisesWaitAndCaps(t *testing.T) {
+	cfg := fastConfig()
+	cfg.MaxBackoff = 5 * time.Second
+	bo := &retryAfterBackOff{inner: cfg.newBackOff(), max: cfg.MaxBackoff}
+
+	// No header: plain exponential schedule.
+	assert.Equal(t, cfg.InitialBackoff, bo.NextBackOff())
+
+	// Retry-After raises (never lowers) the next wait, then is consumed.
+	bo.set(2 * time.Second)
+	assert.Equal(t, 2*time.Second, bo.NextBackOff())
+	assert.Less(t, bo.NextBackOff(), 2*time.Second)
+
+	// Capped at MaxBackoff.
+	bo.set(time.Hour)
+	assert.Equal(t, cfg.MaxBackoff, bo.NextBackOff())
+}
+
+func TestRetryAfterOn503IsHonoured(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := fastConfig() // 10ms initial backoff: only Retry-After explains >=900ms
+	client, _ := newTestClient(cfg)
+	start := time.Now()
+	resp, err := client.Get(srv.URL)
+	require.NoError(t, err)
 	defer resp.Body.Close()
-	if base.calls != 1 || len(waits) != 0 {
-		t.Fatalf("calls=%d waits=%v, want single POST attempt (no resubmission risk)",
-			base.calls, waits)
-	}
-}
-
-func TestContextCancelDuringBackoffStopsRetry(t *testing.T) {
-	base := &scriptedTransport{steps: []func(*http.Request) (*http.Response, error){
-		respond(http.StatusInternalServerError), respond(http.StatusOK),
-	}}
-	cfg := DefaultRetryConfig()
-	cfg.Logger = log.New(io.Discard, "", 0)
-	cfg.sleep = func(ctx context.Context, d time.Duration) error {
-		return ctx.Err()
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	req := getRequest(t).WithContext(ctx)
-	_, err := NewRetryTransport(base, cfg).RoundTrip(req)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("err = %v, want context.Canceled", err)
-	}
-	if base.calls != 1 {
-		t.Fatalf("calls = %d, want 1 (no retry after cancel)", base.calls)
-	}
-}
-
-func TestCircuitBreakerOpensAndHalfOpenProbeCloses(t *testing.T) {
-	now := time.Unix(1_700_000_000, 0)
-	base := &scriptedTransport{steps: []func(*http.Request) (*http.Response, error){
-		respond(http.StatusServiceUnavailable),
-		respond(http.StatusServiceUnavailable),
-		respond(http.StatusOK),
-	}}
-	var waits []time.Duration
-	cfg := testConfig(&waits)
-	cfg.MaxRetries = 0
-	cfg.CircuitFailureThreshold = 2
-	cfg.CircuitOpenDuration = 30 * time.Second
-	cfg.now = func() time.Time { return now }
-	opened := 0
-	cfg.OnCircuitOpen = func() { opened++ }
-	transport := NewRetryTransport(base, cfg)
-
-	for i := 0; i < 2; i++ {
-		resp, err := transport.RoundTrip(getRequest(t))
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-	}
-	if opened != 1 {
-		t.Fatalf("circuit opened %d times, want 1", opened)
-	}
-
-	// Open: fast-fail without touching the network.
-	if _, err := transport.RoundTrip(getRequest(t)); !errors.Is(err, ErrCircuitOpen) {
-		t.Fatalf("err = %v, want ErrCircuitOpen", err)
-	}
-	if base.calls != 2 {
-		t.Fatalf("calls = %d, want 2 (open breaker must not call Horizon)", base.calls)
-	}
-
-	// After the open duration a probe is allowed; success closes the breaker.
-	now = now.Add(31 * time.Second)
-	resp, err := transport.RoundTrip(getRequest(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("probe status = %d, want 200", resp.StatusCode)
-	}
-	resp, err = transport.RoundTrip(getRequest(t))
-	if err != nil {
-		t.Fatalf("request after successful probe: %v", err)
-	}
-	resp.Body.Close()
-}
-
-func TestRetryConfigFromEnv(t *testing.T) {
-	t.Setenv("HORIZON_MAX_RETRIES", "2")
-	t.Setenv("HORIZON_RETRY_BACKOFF", "500ms")
-	t.Setenv("HORIZON_CIRCUIT_FAILURE_THRESHOLD", "9")
-	t.Setenv("HORIZON_CIRCUIT_OPEN_DURATION", "45")
-	cfg := RetryConfigFromEnv()
-	if cfg.MaxRetries != 2 || cfg.BaseBackoff != 500*time.Millisecond ||
-		cfg.CircuitFailureThreshold != 9 || cfg.CircuitOpenDuration != 45*time.Second {
-		t.Fatalf("cfg = %+v, want env overrides applied", cfg)
-	}
-
-	t.Setenv("HORIZON_MAX_RETRIES", "999")
-	t.Setenv("HORIZON_RETRY_BACKOFF", "not-a-duration")
-	cfg = RetryConfigFromEnv()
-	if cfg.MaxRetries != maxAllowedRetries {
-		t.Fatalf("MaxRetries = %d, want clamped to %d", cfg.MaxRetries, maxAllowedRetries)
-	}
-	if cfg.BaseBackoff != defaultBaseBackoff {
-		t.Fatalf("BaseBackoff = %s, want default on invalid value", cfg.BaseBackoff)
-	}
-}
-
-func TestDefaultRetryConfigMatchesIssuePolicy(t *testing.T) {
-	cfg := DefaultRetryConfig()
-	if cfg.MaxRetries != 3 {
-		t.Fatalf("MaxRetries = %d, want 3", cfg.MaxRetries)
-	}
-	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
-	for attempt, w := range want {
-		if got := cfg.normalized().backoffFor(attempt); got != w {
-			t.Fatalf("backoffFor(%d) = %s, want %s", attempt, got, w)
-		}
-	}
-	if IsRetryableStatus(404) || !IsRetryableStatus(429) || !IsRetryableStatus(503) {
-		t.Fatal("IsRetryableStatus: want 404=false, 429=true, 503=true")
-	}
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, int32(2), calls.Load())
+	assert.GreaterOrEqual(t, time.Since(start), 900*time.Millisecond)
 }

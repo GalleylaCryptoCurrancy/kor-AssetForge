@@ -1,0 +1,21 @@
+# Keep the backend build context small: only Go sources are needed.
+.git
+.env
+.env.*
+!.env.example
+*.md
+docs/*.md
+Makefile
+tests/
+**/*_test.go
+**/testdata/
+coverage*
+*.out
+*.test
+backups/
+tmp/
+.vscode/
+.idea/
+.DS_Store
+Dockerfile
+.dockerignore

@@ -31,6 +31,7 @@ type SearchRequest struct {
 	CreatedFrom *time.Time        `form:"created_from" time_format:"2006-01-02"`
 	CreatedTo   *time.Time        `form:"created_to" time_format:"2006-01-02"`
 	Verified    *bool             `form:"verified"`
+	Owner       string            `form:"owner"`
 	Metadata    map[string]string `form:"-"`
 	SortBy      string            `form:"sort_by"` // name | created_at | total_supply | fractions
 	Order       string            `form:"order"`   // asc | desc
@@ -132,6 +133,9 @@ func (s *DBSearchBackend) Search(ctx context.Context, req *SearchRequest) (*Sear
 	if req.Verified != nil {
 		q = q.Where("verified = ?", *req.Verified)
 	}
+	if owner := strings.TrimSpace(req.Owner); owner != "" {
+		q = q.Where("owner_address = ?", owner)
+	}
 	if locations := req.locations(); len(locations) > 0 {
 		q = q.Where("NULLIF(metadata, '')::jsonb ->> 'location' IN ?", locations)
 	}
@@ -162,15 +166,7 @@ func (s *DBSearchBackend) Search(ctx context.Context, req *SearchRequest) (*Sear
 
 	// Price range via subquery on active listings — avoids duplicate rows from JOIN
 	if req.MinPrice != nil || req.MaxPrice != nil {
-		subQ := s.db.Model(&models.Listing{}).Select("asset_id").
-			Where("active = ? AND deleted_at IS NULL", true)
-		if req.MinPrice != nil {
-			subQ = subQ.Where("price_per_unit >= ?", *req.MinPrice)
-		}
-		if req.MaxPrice != nil {
-			subQ = subQ.Where("price_per_unit <= ?", *req.MaxPrice)
-		}
-		q = q.Where("id IN (?)", subQ)
+		q = q.Where("id IN (?)", activeListingPriceQuery(s.db, req))
 	}
 
 	// Count before pagination
@@ -402,6 +398,19 @@ func cleanValues(values []string) []string {
 		}
 	}
 	return result
+}
+
+// activeListingPriceQuery selects asset IDs with an active listing inside the
+// requested price range.
+func activeListingPriceQuery(db *gorm.DB, req *SearchRequest) *gorm.DB {
+	q := db.Model(&models.Listing{}).Select("asset_id").Where("active = ? AND deleted_at IS NULL", true)
+	if req.MinPrice != nil {
+		q = q.Where("price_per_unit >= ?", *req.MinPrice)
+	}
+	if req.MaxPrice != nil {
+		q = q.Where("price_per_unit <= ?", *req.MaxPrice)
+	}
+	return q
 }
 
 // IndexAsset is a no-op for the DB backend
@@ -1035,8 +1044,21 @@ func (es *ESSearchBackend) buildESQueryContext(ctx context.Context, req *SearchR
 		})
 	}
 
-	// Price range filter (would require join with listings in production)
-	// Simplified for ES - in production, might denormalize current min/max price
+	if owner := strings.TrimSpace(req.Owner); owner != "" {
+		filters = append(filters, map[string]interface{}{"term": map[string]interface{}{"owner_address": owner}})
+	}
+
+	// Listing prices live in Postgres, so resolve the matching asset IDs there.
+	// ponytail: ID list grows with matching listings; denormalize min price into the doc if it gets large.
+	if req.MinPrice != nil || req.MaxPrice != nil {
+		ids := []uint{}
+		if dbBackend, ok := es.dbBackend.(*DBSearchBackend); ok && dbBackend.db != nil {
+			if err := activeListingPriceQuery(dbBackend.db.WithContext(ctx), req).Pluck("asset_id", &ids).Error; err != nil {
+				log.Printf("search: price filter lookup failed: %v", err)
+			}
+		}
+		filters = append(filters, map[string]interface{}{"terms": map[string]interface{}{"id": ids}})
+	}
 
 	sort := []map[string]interface{}{}
 	sortBy := req.SortBy

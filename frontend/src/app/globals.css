@@ -131,6 +131,10 @@
   html {
     @apply font-sans;
   }
+  html,
+  body {
+    transition: background-color 180ms ease, color 180ms ease, border-color 180ms ease;
+  }
 
   /*
    * Visible focus indicator for keyboard users (WCAG 2.1 AA 2.4.7).

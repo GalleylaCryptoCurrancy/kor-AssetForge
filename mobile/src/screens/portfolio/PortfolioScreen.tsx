@@ -6,17 +6,11 @@ import {
   ScrollView,
   ActivityIndicator,
 } from 'react-native';
-import { useQuery } from 'react-query';
-import api from '../../services/api';
+import { usePortfolio } from '../../hooks/useAssets';
 
 export default function PortfolioScreen() {
-  const { data: portfolio, isLoading } = useQuery(
-    ['portfolio'],
-    () => api.get('/portfolio'),
-    {
-      select: (response) => response.data,
-    }
-  );
+  const { data: result, isLoading } = usePortfolio();
+  const portfolio = result?.data;
 
   if (isLoading) {
     return (
@@ -28,6 +22,11 @@ export default function PortfolioScreen() {
 
   return (
     <ScrollView style={styles.container}>
+      {result?.fromCache && (
+        <Text style={styles.cachedText}>
+          Saved portfolio from {new Date(result.savedAt).toLocaleString()}
+        </Text>
+      )}
       <View style={styles.summaryCard}>
         <Text style={styles.summaryLabel}>Total Portfolio Value</Text>
         <Text style={styles.summaryValue}>${portfolio?.total_value || '0.00'}</Text>
@@ -94,6 +93,12 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.1,
     shadowRadius: 3,
     elevation: 3,
+  },
+  cachedText: {
+    textAlign: 'center',
+    color: '#666',
+    fontSize: 12,
+    marginTop: 8,
   },
   summaryLabel: {
     color: '#999',

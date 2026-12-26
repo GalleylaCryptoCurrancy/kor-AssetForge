@@ -346,6 +346,10 @@ pub enum DataKey {
     ExemptFromLimit(Address),
     // Multi-signature integration
     MultiSig,
+    // Contract-level emergency pause state
+    Paused,
+    LastUnpauseTime,
+    PauseCooldown,
     // Controlled metadata update keys
     AssetMetadata(u64),             // asset_id -> AssetMetadata
     MetadataUpdateRequest(u64),     // request_id -> MetadataUpdateRequest
@@ -434,6 +438,7 @@ impl AssetToken {
             panic!("already initialized");
         }
         admin.require_auth();
+        Self::require_not_paused(&env);
 
         let asset = Asset {
             id: 1,
@@ -455,6 +460,11 @@ impl AssetToken {
             env.storage().persistent().set(&DataKey::Balance(admin.clone()), &initial_supply);
         }
 
+        env.events().publish(
+            (Symbol::new(&env, "asset_created"), admin.clone()),
+            (asset.id, asset.name.clone(), asset.symbol.clone(), initial_supply),
+        );
+
         1 // asset_id
     }
 
@@ -467,6 +477,7 @@ impl AssetToken {
         proof_data: Option<Bytes>,
     ) -> u64 {
         admin.require_auth();
+        Self::require_not_paused(&env);
 
         // Verification Hook - verify asset authenticity if proof data is provided
         if let Some(proof) = proof_data {
@@ -522,6 +533,7 @@ impl AssetToken {
 
     pub fn mint(env: Env, to: Address, amount: i128, asset_id: u64, emergency_control_id: Address) {
         assert!(amount > 0, "amount must be positive");
+        Self::require_not_paused(&env);
         let asset: Asset = env.storage().instance().get(&DataKey::AssetInfo).expect("Asset not initialized");
         asset.owner.require_auth();
 
@@ -571,6 +583,7 @@ impl AssetToken {
     pub fn transfer(env: Env, from: Address, to: Address, amount: i128, asset_id: u64, emergency_control_id: Address) {
         assert!(amount > 0, "amount must be positive");
         from.require_auth();
+        Self::require_not_paused(&env);
         let ec_client = EmergencyControlClient::new(&env, &emergency_control_id);
         ec_client.require_not_paused(&asset_id, &PauseScope::Transfers);
 
@@ -617,6 +630,7 @@ impl AssetToken {
         emergency_control_id: Address,
     ) -> u64 {
         from.require_auth();
+        Self::require_not_paused(&env);
         assert!(transfers.len() > 0, "batch must contain at least one transfer");
         assert!(transfers.len() <= 50, "batch cannot exceed 50 transfers");
 
@@ -701,6 +715,7 @@ impl AssetToken {
 
     pub fn set_concentration_limit(env: Env, admin: Address, limit_bps: u32) {
         admin.require_auth();
+        Self::require_not_paused(&env);
         let expected_admin: Address = env.storage().instance().get(&DataKey::Admin).expect("admin not set");
         assert_eq!(admin, expected_admin, "not admin");
         assert!(limit_bps <= 10000, "limit must be <= 10000");
@@ -710,6 +725,7 @@ impl AssetToken {
 
     pub fn set_exemption(env: Env, admin: Address, account: Address, is_exempt: bool) {
         admin.require_auth();
+        Self::require_not_paused(&env);
         let expected_admin: Address = env.storage().instance().get(&DataKey::Admin).expect("admin not set");
         assert_eq!(admin, expected_admin, "not admin");
         env.storage().persistent().set(&DataKey::ExemptFromLimit(account.clone()), &is_exempt);
@@ -863,6 +879,7 @@ impl AssetToken {
     pub fn schedule_dividend(env: Env, asset_id: u64, total_dividend: i128, payout_asset: Address, interval: u64) {
         let admin: Address = env.storage().instance().get(&DataKey::Admin).expect("admin not set");
         admin.require_auth();
+        Self::require_not_paused(&env);
         assert!(total_dividend > 0, "dividend must be positive");
 
         let supply = Self::total_supply(env.clone());
@@ -910,6 +927,7 @@ impl AssetToken {
     /// Create a snapshot of token holders at the current time
     pub fn create_snapshot(env: Env, admin: Address) -> u64 {
         admin.require_auth();
+        Self::require_not_paused(&env);
         
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).expect("admin not set");
         assert_eq!(admin, stored_admin, "not admin");
@@ -950,6 +968,7 @@ impl AssetToken {
         snapshot_id: Option<u64>,
     ) -> u64 {
         admin.require_auth();
+        Self::require_not_paused(&env);
         
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).expect("admin not set");
         assert_eq!(admin, stored_admin, "not admin");
@@ -1067,6 +1086,7 @@ impl AssetToken {
     /// Pause all dividend distributions (emergency)
     pub fn pause_dividends(env: Env, admin: Address) {
         admin.require_auth();
+        Self::require_not_paused(&env);
         
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).expect("admin not set");
         assert_eq!(admin, stored_admin, "not admin");
@@ -1078,6 +1098,7 @@ impl AssetToken {
     /// Resume dividend distributions
     pub fn resume_dividends(env: Env, admin: Address) {
         admin.require_auth();
+        Self::require_not_paused(&env);
         
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).expect("admin not set");
         assert_eq!(admin, stored_admin, "not admin");
@@ -1094,6 +1115,7 @@ impl AssetToken {
     /// Pause a specific distribution
     pub fn pause_distribution(env: Env, admin: Address, distribution_id: u64) {
         admin.require_auth();
+        Self::require_not_paused(&env);
         
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).expect("admin not set");
         assert_eq!(admin, stored_admin, "not admin");
@@ -1109,6 +1131,7 @@ impl AssetToken {
     /// Resume a specific distribution
     pub fn resume_distribution(env: Env, admin: Address, distribution_id: u64) {
         admin.require_auth();
+        Self::require_not_paused(&env);
         
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).expect("admin not set");
         assert_eq!(admin, stored_admin, "not admin");
@@ -1401,6 +1424,7 @@ impl AssetToken {
     pub fn set_bridge_config(env: Env, fee_bps: u32, relayer_pool: Address, bridge_timeout: u64, max_pending_per_user: u32, relayer_pubkey: BytesN<32>) {
         let admin: Address = env.storage().instance().get(&DataKey::Admin).expect("admin not set");
         admin.require_auth();
+        Self::require_not_paused(&env);
         let config = BridgeConfig { fee_bps, relayer_pool, bridge_timeout, max_pending_per_user, paused: false, relayer_pubkey };
         env.storage().instance().set(&DataKey::BridgeConfig, &config);
     }
@@ -1408,6 +1432,7 @@ impl AssetToken {
     pub fn set_bridge_paused(env: Env, paused: bool) {
         let admin: Address = env.storage().instance().get(&DataKey::Admin).expect("admin not set");
         admin.require_auth();
+        Self::require_not_paused(&env);
         let mut config: BridgeConfig = env.storage().instance().get(&DataKey::BridgeConfig).expect("not configured");
         config.paused = paused;
         env.storage().instance().set(&DataKey::BridgeConfig, &config);
@@ -1454,6 +1479,7 @@ impl AssetToken {
         assert!(amount > 0, "amount must be positive");
         let admin: Address = env.storage().instance().get(&DataKey::Admin).expect("admin not set");
         admin.require_auth();
+        Self::require_not_paused(&env);
         
         let balance = Self::balance(env.clone(), recipient.clone());
         env.storage().persistent().set(&DataKey::Balance(recipient.clone()), &(balance.checked_add(amount).unwrap()));
@@ -1594,6 +1620,7 @@ impl AssetToken {
     /// When set, sensitive admin operations must be routed through multi-sig.
     pub fn set_multisig(env: Env, admin: Address, multisig: Address) {
         admin.require_auth();
+        Self::require_not_paused(&env);
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).expect("admin not set");
         assert_eq!(admin, stored_admin, "not admin");
         env.storage().instance().set(&DataKey::MultiSig, &multisig);
@@ -1603,6 +1630,100 @@ impl AssetToken {
     /// Get the multi-sig contract address (if set).
     pub fn get_multisig(env: Env) -> Option<Address> {
         env.storage().instance().get(&DataKey::MultiSig)
+    }
+
+    // -----------------------------------------------------------------------
+    // Contract-Level Emergency Pause Mechanism
+    // -----------------------------------------------------------------------
+
+    /// Default cooldown (in seconds) after unpausing before the contract can be
+    /// paused again, preventing immediate re-pause abuse.
+    pub const DEFAULT_UNPAUSE_COOLDOWN_SECS: u64 = 3600;
+
+    /// Pause all token transfers and minting in an emergency.
+    /// Requires direct admin or, if configured, the multi-sig contract.
+    /// Enforces a cooldown after the last unpause to prevent immediate re-pause abuse.
+    pub fn pause(env: Env, caller: Address) {
+        caller.require_auth();
+        Self::require_admin_or_multisig(&env, &caller);
+
+        if Self::is_paused(env.clone()) {
+            panic!("contract is already paused");
+        }
+
+        if let Some(last_unpause) = env
+            .storage()
+            .instance()
+            .get::<_, u64>(&DataKey::LastUnpauseTime)
+        {
+            let cooldown = Self::get_pause_cooldown(env.clone());
+            let now = env.ledger().timestamp();
+            if now < last_unpause.saturating_add(cooldown) {
+                panic!("unpause time-lock active: cannot re-pause yet");
+            }
+        }
+
+        env.storage().instance().set(&DataKey::Paused, &true);
+        env.events().publish(
+            (Symbol::new(&env, "Paused"), caller),
+            env.ledger().timestamp(),
+        );
+    }
+
+    /// Unpause token transfers and minting.
+    /// Requires direct admin or, if configured, the multi-sig contract.
+    pub fn unpause(env: Env, caller: Address) {
+        caller.require_auth();
+        Self::require_admin_or_multisig(&env, &caller);
+
+        if !Self::is_paused(env.clone()) {
+            panic!("contract is not paused");
+        }
+
+        let now = env.ledger().timestamp();
+        env.storage().instance().set(&DataKey::Paused, &false);
+        env.storage().instance().set(&DataKey::LastUnpauseTime, &now);
+        env.events().publish((Symbol::new(&env, "Unpaused"), caller), now);
+    }
+
+    /// Return whether the asset token contract is currently paused.
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    /// Configure the unpause-to-repause cooldown duration in seconds.
+    pub fn set_pause_cooldown(env: Env, caller: Address, cooldown_secs: u64) {
+        caller.require_auth();
+        Self::require_admin_or_multisig(&env, &caller);
+        env.storage()
+            .instance()
+            .set(&DataKey::PauseCooldown, &cooldown_secs);
+        env.events().publish(
+            (Symbol::new(&env, "pause_cooldown_set"), caller),
+            cooldown_secs,
+        );
+    }
+
+    /// Return the configured unpause-to-repause cooldown duration in seconds.
+    pub fn get_pause_cooldown(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::PauseCooldown)
+            .unwrap_or(Self::DEFAULT_UNPAUSE_COOLDOWN_SECS)
+    }
+
+    fn require_not_paused(env: &Env) {
+        if env
+            .storage()
+            .instance()
+            .get::<_, bool>(&DataKey::Paused)
+            .unwrap_or(false)
+        {
+            panic!("contract is paused");
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1695,6 +1816,7 @@ impl AssetToken {
     /// Initialize the verification system with consensus configuration
     pub fn initialize_verification(env: Env, admin: Address, min_verifiers: u32, consensus_threshold: u32, verification_timeout: u64) {
         admin.require_auth();
+        Self::require_not_paused(&env);
         
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).expect("Contract not initialized");
         assert_eq!(admin, stored_admin, "not admin");
@@ -1713,6 +1835,7 @@ impl AssetToken {
     /// Register a new verifier
     pub fn register_verifier(env: Env, admin: Address, verifier: Address) {
         admin.require_auth();
+        Self::require_not_paused(&env);
         
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).expect("Contract not initialized");
         assert_eq!(admin, stored_admin, "not admin");
@@ -1851,6 +1974,7 @@ impl AssetToken {
     /// Deactivate a verifier (admin only)
     pub fn deactivate_verifier(env: Env, admin: Address, verifier: Address) {
         admin.require_auth();
+        Self::require_not_paused(&env);
         
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).expect("Contract not initialized");
         assert_eq!(admin, stored_admin, "not admin");
@@ -1911,6 +2035,7 @@ impl AssetToken {
     /// Set the governance contract address for immutable metadata changes
     pub fn set_metadata_governance(env: Env, admin: Address, governance_id: Address) {
         admin.require_auth();
+        Self::require_not_paused(&env);
         let stored_admin: Address = env.storage().instance().get(&DataKey::Admin).expect("admin not set");
         assert_eq!(admin, stored_admin, "not admin");
 

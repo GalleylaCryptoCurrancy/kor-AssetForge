@@ -7,6 +7,8 @@ import { truncateAddress } from '@/lib/utils'
 import { OnboardingTrigger } from '@/components/onboarding/OnboardingTrigger'
 import { useState } from 'react'
 import { Droplets, Home, Search, Sprout, User, FileText, Wallet, History } from 'lucide-react'
+import { ThemeToggle } from '@/components/ThemeToggle'
+import LanguageSelector from '@/components/LanguageSelector'
 
 interface HeaderProps {
   wallet?: StellarWallet
@@ -87,6 +89,8 @@ export function Header({ wallet, onWalletConnected, onWalletDisconnected }: Head
           </div>
 
           <div className="flex items-center space-x-2">
+            <LanguageSelector />
+            <ThemeToggle />
             <OnboardingTrigger />
             {wallet ? (
               <div className="flex items-center space-x-2">
